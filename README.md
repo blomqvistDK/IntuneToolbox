@@ -2,9 +2,12 @@
 
 The WPF interface and its standalone operation scripts are packaged together. Keep the whole `IntuneToolbox` folder intact when moving or copying it; paths resolve relative to the launcher, not the current working directory.
 
+The toolbox window has its own icon and can be pinned from its taskbar button. A pinned item uses the current PowerShell executable (or the matching edition when hosted elsewhere), `-NoProfile`, and default toolbox settings; tenant and other command-line arguments are not retained. Script execution must be allowed by the applicable PowerShell execution policy. If the toolbox folder is moved, unpin and pin it again. Keep `IntuneToolbox.ico` and `Shared\Set-ToolboxTaskbar.ps1` with the launcher. The separate PowerShell console retains its own icon.
+
 ```text
 IntuneToolbox/
 |-- Invoke-IntuneToolbox-GUI.ps1
+|-- IntuneToolbox.ico
 |-- Features/
 |   |-- Get-IntuneProfiles.ps1
 |   |-- Get-IntuneApps.ps1
@@ -20,6 +23,7 @@ IntuneToolbox/
 |   |-- Get-IntuneDuplicateDevices.ps1
 |   `-- Remove-IntuneDuplicateDevices.ps1
 |-- Shared/
+|   |-- Set-ToolboxTaskbar.ps1
 |   |-- Invoke-IntuneToolboxOperation.ps1
 |   |-- Invoke-IntuneGraphWithRetry.ps1
 |   |-- IntuneAppHelpers.ps1

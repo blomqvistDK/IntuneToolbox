@@ -1990,6 +1990,9 @@ try {
     exit
 }
 
+. (Join-Path $PSScriptRoot 'Shared\Set-ToolboxTaskbar.ps1')
+Set-ToolboxTaskbar -Window $window -IconPath (Join-Path $PSScriptRoot 'IntuneToolbox.ico') -LauncherPath $PSCommandPath -AppId 'BlomqvistDK.IntuneToolbox' -DisplayName 'Intune Toolbox'
+
 # Shared header
 $TxtTenantName      = $window.FindName("TxtTenantName")
 $script:GraphUser = ''

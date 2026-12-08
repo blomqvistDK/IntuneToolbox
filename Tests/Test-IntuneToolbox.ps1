@@ -14,6 +14,7 @@ $toolboxRoot = Split-Path $PSScriptRoot -Parent
 $sourcePaths = @(
     'Invoke-IntuneToolbox-GUI.ps1',
     'Shared\Invoke-IntuneToolboxOperation.ps1',
+    'Shared\Set-ToolboxTaskbar.ps1',
     'Shared\Invoke-IntuneGraphWithRetry.ps1',
     'Features\Get-IntuneProfiles.ps1',
     'Features\Invoke-IntuneProfileAssignment.ps1',
@@ -470,6 +471,18 @@ $auditTestRows = @(& {
 
 $ui = . (Join-Path $toolboxRoot 'Invoke-IntuneToolbox-GUI.ps1') -ValidateOnly
 Assert-IntuneTest (-not $ui.Connected -and $ui.MissingFeatures.Count -eq 0) 'ValidateOnly builds disconnected UI and resolves all feature paths'
+$taskbarHandle = [Windows.Interop.WindowInteropHelper]::new($ui.Window).Handle
+Assert-IntuneTest ($ui.Window.Icon -and [ToolboxTaskbar.WindowProperties]::Read($taskbarHandle, 5) -eq 'BlomqvistDK.IntuneToolbox' -and [ToolboxTaskbar.WindowProperties]::Read($taskbarHandle, 4) -eq 'Intune Toolbox') 'Intune GUI has its own icon and window taskbar identity'
+$otherWindow = [Windows.Window]::new()
+try {
+    $otherHandle = [Windows.Interop.WindowInteropHelper]::new($otherWindow).EnsureHandle()
+    Assert-IntuneTest (-not [ToolboxTaskbar.WindowProperties]::Read($otherHandle, 5)) 'Toolbox identity does not alter another window in the same process'
+} finally { $otherWindow.Close() }
+$missingIconRejected = $false
+try {
+    Set-ToolboxTaskbar -Window $ui.Window -IconPath (Join-Path $toolboxRoot 'missing-toolbox-test.ico') -LauncherPath (Join-Path $toolboxRoot 'Invoke-IntuneToolbox-GUI.ps1') -AppId 'test.missing' -DisplayName 'Test'
+} catch { $missingIconRejected = $_.Exception.Message -like '*taskbar file not found*' }
+Assert-IntuneTest $missingIconRejected 'Missing toolbox icon is reported explicitly'
 
 function New-IntuneAPTestRow {
     param([string]$Serial, [string]$Tag = 'Pilot', [string]$ManagedDeviceId = 'managed-1', [string]$UpdateStatus = '', [bool]$Eligible = $true)
@@ -1429,6 +1442,8 @@ try {
     try {
         $portableUi = & (Join-Path $portableRoot 'Invoke-IntuneToolbox-GUI.ps1') -ValidateOnly
         Assert-IntuneTest ($portableUi.MissingFeatures.Count -eq 0) 'Copied toolbox resolves features from another working directory and a path with spaces'
+        $portableHandle = [Windows.Interop.WindowInteropHelper]::new($portableUi.Window).Handle
+        Assert-IntuneTest ($portableUi.Window.Icon -and [ToolboxTaskbar.WindowProperties]::Read($portableHandle, 2).Contains('"' + (Join-Path $portableRoot 'Invoke-IntuneToolbox-GUI.ps1') + '"') -and [ToolboxTaskbar.WindowProperties]::Read($portableHandle, 3) -eq ((Join-Path $portableRoot 'IntuneToolbox.ico') + ',0')) 'Copied toolbox loads its icon and taskbar relaunch properties from its own path'
     } finally { Pop-Location }
 } finally {
     if ($portableUi) { $portableUi.Window.Close() }
