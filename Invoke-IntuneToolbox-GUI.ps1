@@ -25,6 +25,7 @@ v1.8 - Added read-only Intune Audit Lookup with user/target search, color-coded 
 v1.9 - Replaced Autopilot Group Tags with the Autopilot Group Tag Tool: serial/CSV lookup, profile assignment details, entered/CSV/clear tag actions, export, optional tenant-wide sync, and bulk Fresh Start
 v2.0 - Added App Management: all-platform inventory, bulk app assignments, and settings-preserving direct assignment editing/removal
 v2.1 - Added App Management Replace: previewed, add-first replacement of same-intent direct app assignments
+v2.2 - Added Device Actions: bulk Sync, Restart and Fresh Start on devices from an Entra group, CSV file, or pasted list
 
 .PRIVATEDATA
 #>
@@ -43,6 +44,7 @@ v2.1 - Added App Management Replace: previewed, add-first replacement of same-in
       Tab 4 - Duplicate Devices  : Identify duplicate Windows records and manually remove eligible stale records.
       Tab 5 - Audit Lookup       : Search historical Intune changes by user and target name.
       Tab 6 - App Management     : Load/filter apps, set Win32 available uninstall, bulk assign/replace, and inspect/edit/remove assignments.
+      Tab 7 - Device Actions     : Bulk Sync, Restart, or Fresh Start on devices chosen by Entra group, CSV file, or pasted list.
 
 .EXAMPLE
     Interactive (user) authentication:
@@ -80,7 +82,7 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 
-$script:ToolVersion = '2.1'
+$script:ToolVersion = '2.2'
 $script:GraphState = [hashtable]::Synchronized(@{
     RequestedTenant = $TenantId
     ExpectedTenant = ''
@@ -819,6 +821,8 @@ $script:GraphState = [hashtable]::Synchronized(@{
                             <TextBlock Text="DEVICES" Style="{StaticResource NavCategory}"/>
                             <RadioButton x:Name="NavDuplicateDevices" GroupName="ToolNavigation" Tag="3"
                                          Content="Duplicate Devices" Style="{StaticResource NavItem}"/>
+                            <RadioButton x:Name="NavDeviceActions" GroupName="ToolNavigation" Tag="6"
+                                         Content="Device Actions" Style="{StaticResource NavItem}"/>
                             <TextBlock Text="AUDIT" Style="{StaticResource NavCategory}"/>
                             <RadioButton x:Name="NavAuditLookup" GroupName="ToolNavigation" Tag="4"
                                          Content="Audit Lookup" Style="{StaticResource NavItem}"/>
@@ -852,7 +856,8 @@ $script:GraphState = [hashtable]::Synchronized(@{
                     <TextBlock x:Name="TxtPageTitle" Text="Profile Management" FontSize="19" FontWeight="SemiBold"
                                Foreground="{DynamicResource TextBrush}"/>
                     <TextBlock x:Name="TxtPageDescription"
-                               Text="Manage, rename, assign, export, and remove Intune configuration profiles."
+                               Text="Browse Intune configuration profiles and bulk rename, assign, export or delete them. Load profiles, filter, then act on the ones you select."
+                               TextWrapping="Wrap"
                                FontSize="11" Foreground="{DynamicResource SubTextBrush}" Margin="0,3,0,0"/>
                 </StackPanel>
                 <TabControl Grid.Row="1" x:Name="MainTabs" Padding="0" Style="{StaticResource PageHostTabControl}">
@@ -1091,6 +1096,7 @@ $script:GraphState = [hashtable]::Synchronized(@{
                                                             <ComboBoxItem Content="All Devices" Tag="Devices"/>
                                                             <ComboBoxItem Content="Group"       Tag="Group"/>
                                                         </ComboBox>
+                                                        <TextBlock Text="For Replace, Exclude requires a Group target." TextWrapping="Wrap" Foreground="{DynamicResource SubTextBrush}" FontSize="10" Margin="0,4,0,0"/>
                                                     </StackPanel>
                                                     <StackPanel Grid.Row="1" Grid.ColumnSpan="3" x:Name="PanelGroupSearch" Margin="0,8,0,0">
                                                         <Label Content="Search for groups"/>
@@ -1141,6 +1147,7 @@ $script:GraphState = [hashtable]::Synchronized(@{
                                                 <Grid.RowDefinitions>
                                                     <RowDefinition Height="Auto"/>
                                                     <RowDefinition Height="Auto"/>
+                                                    <RowDefinition Height="Auto"/>
                                                 </Grid.RowDefinitions>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="*"/>
@@ -1151,10 +1158,18 @@ $script:GraphState = [hashtable]::Synchronized(@{
                                                     <Label Content="Remove scope"/>
                                                     <ComboBox x:Name="ComboRemoveScope">
                                                         <ComboBoxItem Content="Remove group assignment" Tag="Group" IsSelected="True"/>
-                                                        <ComboBoxItem Content="Remove ALL assignments"  Tag="All"/>
+                                                        <ComboBoxItem Content="Remove from all targets" Tag="All"/>
                                                     </ComboBox>
                                                 </StackPanel>
-                                                <StackPanel Grid.Row="1" Grid.ColumnSpan="3" x:Name="PanelRemoveGroup" Margin="0,8,0,0">
+                                                <StackPanel Grid.Row="1" Grid.ColumnSpan="3">
+                                                    <Label Content="Assignment type to remove" Margin="0,8,0,0"/>
+                                                    <ComboBox x:Name="ComboRemoveType">
+                                                        <ComboBoxItem Content="Include" Tag="include"/>
+                                                        <ComboBoxItem Content="Exclude" Tag="exclude" IsSelected="True"/>
+                                                        <ComboBoxItem Content="Both"    Tag="both"/>
+                                                    </ComboBox>
+                                                </StackPanel>
+                                                <StackPanel Grid.Row="2" Grid.ColumnSpan="3" x:Name="PanelRemoveGroup" Margin="0,8,0,0">
                                                     <Label Content="Search for groups"/>
                                                     <Grid>
                                                         <Grid.ColumnDefinitions>
@@ -1176,12 +1191,6 @@ $script:GraphState = [hashtable]::Synchronized(@{
                                                         <Button x:Name="BtnClearQueuedRemoveGroups" Content="Clear" Style="{StaticResource SecondaryBtn}"/>
                                                     </WrapPanel>
                                                     <TextBlock Text="Apply removes assignments for every queued group; no highlighting required." TextWrapping="Wrap" Foreground="{DynamicResource SubTextBrush}" FontSize="10" Margin="0,4,0,0"/>
-                                                    <Label Content="Assignment type to remove" Margin="0,8,0,0"/>
-                                                    <ComboBox x:Name="ComboRemoveType">
-                                                        <ComboBoxItem Content="Include" Tag="include"/>
-                                                        <ComboBoxItem Content="Exclude" Tag="exclude" IsSelected="True"/>
-                                                        <ComboBoxItem Content="Both"    Tag="both"/>
-                                                    </ComboBox>
                                                 </StackPanel>
                                             </Grid>
                                         </GroupBox>
@@ -1964,6 +1973,213 @@ $script:GraphState = [hashtable]::Synchronized(@{
                     </ScrollViewer>
                 </Grid>
             </TabItem>
+
+            <!-- ════════════════════════════════════
+                 TAB 6 — DEVICE ACTIONS
+                 ════════════════════════════════════ -->
+            <TabItem Header="Device Actions">
+                <Grid Margin="0,8,0,0">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*" MinHeight="160"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+
+                    <StackPanel Grid.Row="0">
+                        <Label Content="Device source" Padding="0,0,0,2"/>
+                        <ComboBox x:Name="CmbDASource" SelectedIndex="0" HorizontalAlignment="Left" Width="260">
+                            <ComboBoxItem Content="Choose a source" Tag=""/>
+                            <ComboBoxItem Content="Entra group" Tag="Group"/>
+                            <ComboBoxItem Content="CSV file" Tag="Csv"/>
+                            <ComboBoxItem Content="Device list" Tag="List"/>
+                        </ComboBox>
+
+                        <Grid x:Name="PanelDAGroup" Visibility="Collapsed" Margin="0,8,0,0" MaxWidth="900" HorizontalAlignment="Stretch">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Grid Grid.Row="0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="8"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox x:Name="TxtDAGroupSearch" ToolTip="Group display name (contains)"/>
+                                    <Button x:Name="BtnDASearchGroup" Grid.Column="2" Style="{StaticResource SecondaryBtn}" Content="Search" MinWidth="70"/>
+                                </Grid>
+                                <ListBox x:Name="ListDAGroups" Grid.Row="1" Height="110" Margin="0,6,0,0" DisplayMemberPath="DisplayName" SelectionMode="Single"/>
+                                <Grid Grid.Row="2" Margin="0,6,0,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <CheckBox x:Name="ChkDAUserDevices" VerticalAlignment="Center" Content="Include users' devices"
+                                              ToolTip="Also add the managed devices of user members of the group"/>
+                                    <Button x:Name="BtnDAAddGroup" Grid.Column="1" Style="{StaticResource PrimaryBtn}" Content="Add members" MinWidth="100"/>
+                                </Grid>
+                            </Grid>
+                        </Grid>
+
+                        <Grid x:Name="PanelDACsv" Visibility="Collapsed" Margin="0,8,0,0" MaxWidth="900" HorizontalAlignment="Stretch">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <Grid Grid.Row="0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="BtnDAImportCsv" Style="{StaticResource PrimaryBtn}" Content="Import CSV..."/>
+                                    <TextBlock x:Name="TxtDACsvFile" Grid.Column="2" Text="No CSV file loaded" FontSize="11"
+                                               Foreground="{DynamicResource SubTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                </Grid>
+                                <TextBlock Grid.Row="1" Margin="0,8,0,0" FontSize="10" TextWrapping="Wrap"
+                                           Foreground="{DynamicResource SubTextBrush}"
+                                           Text="Use a column named DeviceName, SerialNumber, DeviceId, IntuneDeviceId or Identifier (a headerless single column also works). Comma or semicolon delimited. Names, serial numbers and IDs are auto-detected."/>
+                            </Grid>
+                        </Grid>
+
+                        <Grid x:Name="PanelDAList" Visibility="Collapsed" Margin="0,8,0,0" MaxWidth="900" HorizontalAlignment="Stretch">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto"/>
+                                    <RowDefinition Height="Auto"/>
+                                </Grid.RowDefinitions>
+                                <TextBox x:Name="TxtDAList" Height="120" AcceptsReturn="True" TextWrapping="NoWrap"
+                                         VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                                         ToolTip="One per line, or separated by commas/semicolons: device names, serial numbers, Intune or Entra device IDs"/>
+                                <Button x:Name="BtnDAAddList" Grid.Row="1" Margin="0,6,0,0" HorizontalAlignment="Right"
+                                        Style="{StaticResource PrimaryBtn}" Content="Look up and add" MinWidth="120"/>
+                            </Grid>
+                                                                </Grid>
+                                                            </StackPanel>
+
+                    <GroupBox Grid.Row="1" Header="Devices" Margin="0,6,0,6">
+                        <Grid>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="*" MinHeight="60"/>
+                            </Grid.RowDefinitions>
+                            <Grid Grid.Row="1" Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="260"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="150"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="150"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="TxtDAFilter" ToolTip="Filter by name, serial number, user, source, or any shown value"/>
+                                <ComboBox x:Name="CmbDAOsFilter" Grid.Column="2" SelectedIndex="0" ToolTip="Operating system">
+                                    <ComboBoxItem Content="All operating systems" Tag=""/>
+                                    <ComboBoxItem Content="Windows" Tag="Windows"/>
+                                    <ComboBoxItem Content="macOS" Tag="macOS"/>
+                                    <ComboBoxItem Content="iOS / iPadOS" Tag="iOS"/>
+                                    <ComboBoxItem Content="Android" Tag="Android"/>
+                                    <ComboBoxItem Content="Linux" Tag="Linux"/>
+                                </ComboBox>
+                                <ComboBox x:Name="CmbDAMatchFilter" Grid.Column="4" SelectedIndex="0" ToolTip="Match status">
+                                    <ComboBoxItem Content="All match results" Tag=""/>
+                                    <ComboBoxItem Content="Matched only" Tag="Found"/>
+                                    <ComboBoxItem Content="Not matched" Tag="NotFound"/>
+                                    <ComboBoxItem Content="Ambiguous" Tag="Ambiguous"/>
+                                </ComboBox>
+                                <ComboBox x:Name="CmbDAComplianceFilter" Grid.Column="6" SelectedIndex="0" ToolTip="Compliance state">
+                                    <ComboBoxItem Content="All compliance" Tag=""/>
+                                    <ComboBoxItem Content="Compliant" Tag="compliant"/>
+                                    <ComboBoxItem Content="Noncompliant" Tag="noncompliant"/>
+                                    <ComboBoxItem Content="Other" Tag="other"/>
+                                </ComboBox>
+                            </Grid>
+                            <Grid Grid.Row="0" Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="6"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="TxtDACounters" VerticalAlignment="Center" FontSize="11"
+                                           Foreground="{DynamicResource SubTextBrush}" Text="0 loaded  •  0 matched  •  0 selected"/>
+                                <Button x:Name="BtnDASelectAll" Grid.Column="1" Style="{StaticResource SecondaryBtn}" Content="Select all matched"/>
+                                <Button x:Name="BtnDADeselectAll" Grid.Column="3" Style="{StaticResource SecondaryBtn}" Content="Clear selection"/>
+                                <Button x:Name="BtnDAExport" Grid.Column="5" Style="{StaticResource SecondaryBtn}" Content="Export CSV..."/>
+                                <Button x:Name="BtnDAClear" Grid.Column="7" Style="{StaticResource TertiaryBtn}" Content="Clear list"/>
+                            </Grid>
+                            <ListView x:Name="ListDADevices" Grid.Row="2" SelectionMode="Extended">
+                                <ListView.View>
+                                    <GridView>
+                                        <GridViewColumn Header="Input" DisplayMemberBinding="{Binding Input}" Width="150"/>
+                                        <GridViewColumn Header="Device Name" DisplayMemberBinding="{Binding DeviceName}" Width="150"/>
+                                        <GridViewColumn Header="OS" DisplayMemberBinding="{Binding OperatingSystem}" Width="80"/>
+                                        <GridViewColumn Header="Serial Number" DisplayMemberBinding="{Binding SerialNumber}" Width="130"/>
+                                        <GridViewColumn Header="Primary User" DisplayMemberBinding="{Binding UserPrincipalName}" Width="190"/>
+                                        <GridViewColumn Header="Last Sync" DisplayMemberBinding="{Binding LastSync}" Width="130"/>
+                                        <GridViewColumn Header="Compliance" DisplayMemberBinding="{Binding Compliance}" Width="90"/>
+                                        <GridViewColumn Header="Source" DisplayMemberBinding="{Binding Source}" Width="110"/>
+                                        <GridViewColumn Header="Match" DisplayMemberBinding="{Binding MatchStatus}" Width="80"/>
+                                        <GridViewColumn Header="Result" DisplayMemberBinding="{Binding Result}" Width="150"/>
+                                        <GridViewColumn Header="Details" DisplayMemberBinding="{Binding Details}" Width="320"/>
+                                    </GridView>
+                                </ListView.View>
+                            </ListView>
+                        </Grid>
+                    </GroupBox>
+
+                    <GroupBox Grid.Row="2" Header="Action on selected devices">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="200"/>
+                                <ColumnDefinition Width="16"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Label Content="Action" VerticalAlignment="Center"/>
+                            <ComboBox x:Name="CmbDAAction" Grid.Column="2" SelectedIndex="0">
+                                <ComboBoxItem Content="Sync" Tag="Sync" ToolTip="Ask the device to check in with Intune now"/>
+                                <ComboBoxItem Content="Restart" Tag="Restart" ToolTip="Restart the device (the user may lose unsaved work)"/>
+                                <ComboBoxItem Content="Fresh Start (Windows)" Tag="FreshStart" ToolTip="Reinstall Windows and remove apps"/>
+                            </ComboBox>
+                            <CheckBox x:Name="ChkDAKeepUserData" Grid.Column="4" VerticalAlignment="Center" IsChecked="False"
+                                      Content="Keep user data (Fresh Start only)" IsEnabled="False"/>
+                            <Button x:Name="BtnDARun" Grid.Column="6" Style="{StaticResource DangerBtn}" Content="Run on selected" MinWidth="130" Height="28"/>
+                        </Grid>
+                    </GroupBox>
+
+                    <Expander x:Name="DeviceActionActivityExpander" Grid.Row="3" IsExpanded="False" Margin="0,4,0,0">
+                        <Expander.Header>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <TextBlock Text="Activity" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"/>
+                                <TextBlock x:Name="TxtDeviceActionActivitySummary" Grid.Column="1" Text="No activity yet" FontSize="10"
+                                           Foreground="{DynamicResource SubTextBrush}" TextTrimming="CharacterEllipsis"
+                                           HorizontalAlignment="Stretch" TextAlignment="Left" Margin="12,0,0,0"/>
+                            </Grid>
+                        </Expander.Header>
+                        <ScrollViewer x:Name="DeviceActionLogScroll" VerticalScrollBarVisibility="Auto" MaxHeight="150">
+                            <RichTextBox x:Name="TxtDeviceActionLog" IsReadOnly="True"
+                                         Background="{DynamicResource InputBgBrush}" Foreground="{DynamicResource TextBrush}"
+                                         BorderThickness="0" FontFamily="Consolas" FontSize="11"
+                                         VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled"/>
+                        </ScrollViewer>
+                    </Expander>
+                </Grid>
+            </TabItem>
         </TabControl>
 
             </Grid>
@@ -2085,15 +2301,16 @@ $BtnDeleteExecute     = $window.FindName("BtnDeleteExecute")
 # Tab 2 — Autopilot Group Tags
 $MainTabs           = $window.FindName("MainTabs")
 $script:ToolPageInfoByIndex = @{
-    0 = @{ Title = 'Profile Management'; Description = 'Manage, rename, assign, export, and remove Intune configuration profiles.' }
-    1 = @{ Title = 'Autopilot Group Tags'; Description = 'Look up devices by serial number or CSV, review profile assignments, and change group tags on selected devices.' }
-    2 = @{ Title = 'Setting Search'; Description = 'Find settings across loaded Settings Catalog profiles.' }
-    3 = @{ Title = 'Duplicate Devices'; Description = 'Review duplicate Windows records; protect keepers and manually remove eligible stale records.' }
-    4 = @{ Title = 'Audit Lookup'; Description = 'Search historical Intune changes by initiating user and target name.' }
-    5 = @{ Title = 'App Management'; Description = 'Load and filter Intune apps, bulk assign, and inspect or edit direct assignments.' }
+    0 = @{ Title = 'Profile Management'; Description = 'Browse Intune configuration profiles and bulk rename, assign, export or delete them. Load profiles, filter, then act on the ones you select.' }
+    1 = @{ Title = 'Autopilot Group Tags'; Description = 'Look up Autopilot devices by serial number (typed or CSV), review their deployment profile assignments, and set or change the group tag on selected devices in bulk.' }
+    2 = @{ Title = 'Setting Search'; Description = 'Search for a setting name or value across all loaded Settings Catalog profiles to see which profiles configure it.' }
+    3 = @{ Title = 'Duplicate Devices'; Description = 'Find Windows devices with duplicate records (same serial number), review which record to keep, and remove the stale duplicates that are eligible.' }
+    4 = @{ Title = 'Audit Lookup'; Description = 'Search the Intune audit log for historical changes by the user who made them and by the name of the changed object.' }
+    5 = @{ Title = 'App Management'; Description = 'Load and filter Intune apps, bulk assign them to groups, and inspect or edit existing direct assignments (including available/uninstall intents).' }
+    6 = @{ Title = 'Device Actions'; Description = 'Run Sync, Restart or Fresh Start (Windows) on many Intune managed devices at once. Build the device list from an Entra group, a CSV file or a pasted list of names, serial numbers or IDs.' }
 }
 $script:NavigationByIndex = @{}
-foreach ($navigationName in @('NavProfileManagement', 'NavGroupTags', 'NavSettingSearch', 'NavDuplicateDevices', 'NavAuditLookup', 'NavAppManagement')) {
+foreach ($navigationName in @('NavProfileManagement', 'NavGroupTags', 'NavSettingSearch', 'NavDuplicateDevices', 'NavDeviceActions', 'NavAuditLookup', 'NavAppManagement')) {
     $navigationItem = $window.FindName($navigationName)
     if (-not $navigationItem) { continue }
     $script:NavigationByIndex[[int]$navigationItem.Tag] = $navigationItem
@@ -2504,14 +2721,15 @@ function Test-AssignmentReady {
         $targetType = Get-SelectedTag $ComboTargetType
         $filterMode = Get-SelectedTag $ComboFilterMode
         if (-not $targetType -or -not $filterMode -or -not (Get-SelectedTag $ComboIncludeExclude)) { return $false }
+        if ($action -eq 'Replace' -and (Get-SelectedTag $ComboIncludeExclude) -eq 'exclude' -and $targetType -ne 'Group') { return $false }
         if ($targetType -eq 'Group' -and $ListQueuedGroups.Items.Count -eq 0) { return $false }
         if ($filterMode -ne 'None' -and -not $ListFilters.SelectedItem) { return $false }
         return $true
     }
     if ($action -eq 'Remove') {
         $removeScope = Get-SelectedTag $ComboRemoveScope
-        if (-not $removeScope) { return $false }
-        if ($removeScope -eq 'Group' -and ($ListQueuedRemoveGroups.Items.Count -eq 0 -or -not (Get-SelectedTag $ComboRemoveType))) { return $false }
+        if (-not $removeScope -or -not (Get-SelectedTag $ComboRemoveType)) { return $false }
+        if ($removeScope -eq 'Group' -and $ListQueuedRemoveGroups.Items.Count -eq 0) { return $false }
         return $true
     }
     return $false
@@ -2707,6 +2925,10 @@ function Invoke-InBackground {
         'TxtAuditLog' {
             $activityExpander = $AuditActivityExpander
             $activitySummary = $TxtAuditActivitySummary
+        }
+        'TxtDeviceActionLog' {
+            $activityExpander = $DeviceActionActivityExpander
+            $activitySummary = $TxtDeviceActionActivitySummary
         }
         'TxtAppLog' {
             $activityExpander = $AppUI.AppActivityExpander
@@ -3466,6 +3688,8 @@ $ComboTargetType.Add_SelectionChanged({
     Update-ProfileCounters
 })
 
+$ComboIncludeExclude.Add_SelectionChanged({ Update-ProfileCounters })
+
 $ComboFilterMode.Add_SelectionChanged({
     $mode = Get-SelectedTag $ComboFilterMode
     Show-Panel $PanelFilterList ($mode -ne 'None')
@@ -3593,17 +3817,31 @@ function Get-AssignmentParameters {
         if ($parameters.FilterMode -ne 'None') { $parameters.AssignmentFilter = $ListFilters.SelectedItem }
     } else {
         $parameters.RemoveScope = Get-SelectedTag $ComboRemoveScope
+        $parameters.RemoveType = Get-SelectedTag $ComboRemoveType
         if ($parameters.RemoveScope -eq 'Group') {
             $parameters.RemoveGroup = @($ListQueuedRemoveGroups.Items)
-            $parameters.RemoveType = Get-SelectedTag $ComboRemoveType
         }
     }
     return $parameters
 }
 
+function Get-AssignmentReplaceImpact {
+    param([string]$IncludeExclude)
+    return "`nAll existing direct $IncludeExclude assignments will be replaced, regardless of target type or existing filter. Direct assignments of the other type will be preserved."
+}
+
+function Get-AssignmentRemoveTargetDetail {
+    param([hashtable]$Parameters)
+    if ($Parameters.RemoveScope -eq 'All') {
+        if ($Parameters.RemoveType -eq 'both') { return 'ALL direct assignments' }
+        return "ALL direct $($Parameters.RemoveType) assignments"
+    }
+    return "$($Parameters.RemoveType) assignments for $($Parameters.RemoveGroup.Count) group(s):`n$($Parameters.RemoveGroup.DisplayName -join "`n")"
+}
+
 $BtnAssignExecute.Add_Click({
     if (-not (Test-AssignmentReady)) {
-        Write-AssignLog "Select profiles, an action and target, queue at least one group for group operations, and select any enabled filter." 'WARN'
+        Write-AssignLog "Select profiles, an action and target, queue at least one group for group operations, and select any enabled filter. Exclude Replace requires a Group target." 'WARN'
         return
     }
     # Use the same UI-thread snapshot for confirmation and the background operation.
@@ -3611,15 +3849,14 @@ $BtnAssignExecute.Add_Click({
     $action = $assignmentParameters.Action
     $selectedProfiles = $assignmentParameters.Profiles
     $targetDetail = if ($action -eq 'Remove') {
-        if ($assignmentParameters.RemoveScope -eq 'All') { 'ALL direct assignments' }
-        else { "$($assignmentParameters.RemoveType) assignments for $($assignmentParameters.RemoveGroup.Count) group(s):`n$($assignmentParameters.RemoveGroup.DisplayName -join "`n")" }
+        Get-AssignmentRemoveTargetDetail $assignmentParameters
     } elseif ($assignmentParameters.TargetType -eq 'Group') {
         "$($assignmentParameters.IncludeExclude) $($assignmentParameters.TargetGroup.Count) group(s):`n$($assignmentParameters.TargetGroup.DisplayName -join "`n")"
     } else { "All $($assignmentParameters.TargetType)" }
     if ($assignmentParameters.FilterMode -and $assignmentParameters.FilterMode -ne 'None') {
         $targetDetail += "`nFilter: $($assignmentParameters.FilterMode) $($assignmentParameters.AssignmentFilter.DisplayName)"
     }
-    $confirmImpact = if ($action -eq 'Replace') { "`nAll existing direct assignments will be replaced by the complete new target set." } else { '' }
+    $confirmImpact = if ($action -eq 'Replace') { Get-AssignmentReplaceImpact $assignmentParameters.IncludeExclude } else { '' }
     $confirmMsg = "$action assignments on $($selectedProfiles.Count) profile(s).`nTargets: $targetDetail$confirmImpact`n`nThis action will take effect in Intune immediately. Continue?"
     $result = [System.Windows.MessageBox]::Show($confirmMsg, "Confirm Bulk Assignment", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
     if ($result -ne [System.Windows.MessageBoxResult]::Yes) {
@@ -3914,6 +4151,322 @@ $BtnAPExport.Add_Click({
     }
 })
 #endregion Tab 2 — Autopilot
+
+#region Device Actions
+
+foreach ($controlName in @(
+    'TxtDAGroupSearch', 'BtnDASearchGroup', 'ListDAGroups', 'ChkDAUserDevices', 'BtnDAAddGroup',
+    'BtnDAImportCsv', 'TxtDACsvFile', 'TxtDAList', 'BtnDAAddList', 'TxtDACounters', 'BtnDASelectAll',
+    'BtnDADeselectAll', 'BtnDAExport', 'BtnDAClear', 'ListDADevices', 'CmbDAAction', 'ChkDAKeepUserData',
+    'TxtDAFilter', 'CmbDAOsFilter', 'CmbDAMatchFilter', 'CmbDAComplianceFilter',
+    'CmbDASource', 'PanelDAGroup', 'PanelDACsv', 'PanelDAList',
+    'BtnDARun', 'DeviceActionActivityExpander', 'TxtDeviceActionActivitySummary', 'DeviceActionLogScroll',
+    'TxtDeviceActionLog'
+)) { Set-Variable -Name $controlName -Value $window.FindName($controlName) }
+
+$script:DARows = [System.Collections.Generic.List[object]]::new()
+$script:DAResults = [System.Collections.Generic.List[object]]::new()
+$script:DAButtons = @($BtnDARun, $BtnDASearchGroup, $BtnDAAddGroup, $BtnDAImportCsv, $BtnDAAddList,
+    $BtnDASelectAll, $BtnDADeselectAll, $BtnDAExport, $BtnDAClear)
+$script:DAScopesRead = @('DeviceManagementManagedDevices.Read.All')
+
+function Write-DeviceActionLog {
+    param([string]$Message, [string]$Level = 'INFO')
+    Write-ActivityEntry -LogBox $TxtDeviceActionLog -LogScroll $DeviceActionLogScroll `
+        -Expander $DeviceActionActivityExpander -Summary $TxtDeviceActionActivitySummary -Message $Message -Level $Level
+}
+
+function Get-DAIdentifierInput {
+    param([string]$Text)
+    $seen = @{}
+    foreach ($value in @($Text -split '[\r\n,;\t]+')) {
+        $item = $value.Trim().Trim('"').Trim()
+        if (-not $item) { continue }
+        $key = $item.ToUpperInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $item
+    }
+}
+
+function Get-DACsvIdentifiers {
+    param([Parameter(Mandatory)][string]$Path)
+    $lines = @(Get-Content -LiteralPath $Path -Encoding UTF8 | Where-Object { $_ -and $_.Trim() })
+    if ($lines.Count -eq 0) { return @() }
+    $delimiter = if (($lines[0].ToCharArray() | Where-Object { $_ -eq ';' }).Count -gt ($lines[0].ToCharArray() | Where-Object { $_ -eq ',' }).Count) { ';' } else { ',' }
+    $known = '^(devicename|name|serialnumber|serial|deviceserialnumber|deviceid|azureaddeviceid|entradeviceid|intunedeviceid|manageddeviceid|id|identifier)$'
+    $headers = @($lines[0].Split($delimiter) | ForEach-Object { $_.Trim().Trim('"') })
+    $identifierColumns = @($headers | Where-Object { ($_ -replace '[\s_\-]', '').ToLowerInvariant() -match $known })
+    if ($identifierColumns.Count) {
+        $values = foreach ($row in @(Import-Csv -LiteralPath $Path -Delimiter $delimiter -Encoding UTF8)) {
+            foreach ($column in $identifierColumns) { [string]$row.$column }
+        }
+    } else {
+        $values = foreach ($line in $lines) { $line.Split($delimiter)[0].Trim().Trim('"') }
+    }
+    @(Get-DAIdentifierInput (($values | Where-Object { $_ }) -join "`n"))
+}
+
+function Get-DARowKey {
+    param($Row)
+    if ($Row.MatchStatus -eq 'Found' -and $Row.Id) { return $Row.Id.ToLowerInvariant() }
+    return "#$($Row.Source)|$($Row.Input)|$($Row.MatchStatus)"
+}
+
+function Get-DASelectedRows {
+    @($ListDADevices.SelectedItems | Where-Object { $_.MatchStatus -eq 'Found' -and $_.Id })
+}
+
+function Test-DARowVisible {
+    param($Row)
+    $os = [string](Get-SelectedTag $CmbDAOsFilter)
+    $match = [string](Get-SelectedTag $CmbDAMatchFilter)
+    $compliance = [string](Get-SelectedTag $CmbDAComplianceFilter)
+    if ($os -and $Row.OperatingSystem -notlike "$os*") { return $false }
+    if ($match -and $Row.MatchStatus -ne $match) { return $false }
+    if ($compliance) {
+        $state = ([string]$Row.Compliance).ToLowerInvariant()
+        if ($compliance -eq 'other') { if ($state -in @('compliant', 'noncompliant')) { return $false } }
+        elseif ($state -ne $compliance) { return $false }
+    }
+    $text = $TxtDAFilter.Text.Trim()
+    if ($text) {
+        $haystack = (@($Row.Input, $Row.DeviceName, $Row.SerialNumber, $Row.UserPrincipalName, $Row.Source, $Row.Result, $Row.Details) -join ' ')
+        if ($haystack.IndexOf($text, [StringComparison]::OrdinalIgnoreCase) -lt 0) { return $false }
+    }
+    return $true
+}
+
+function Update-DACounters {
+    $matched = @($script:DARows | Where-Object { $_.MatchStatus -eq 'Found' }).Count
+    $selected = @(Get-DASelectedRows).Count
+    $unmatched = $script:DARows.Count - $matched
+    $visibleText = if ($ListDADevices.Items.Count -ne $script:DARows.Count) { "  •  $($ListDADevices.Items.Count) shown" } else { '' }
+    $TxtDACounters.Text = "$($script:DARows.Count) loaded  •  $matched matched  •  $unmatched not matched$visibleText  •  $selected selected"
+    $isBusy = $script:BusyButtonCounts.ContainsKey($BtnDARun.Name)
+    $hasRows = $script:DARows.Count -gt 0
+    Set-ButtonAvailability -Button $BtnDARun -Available ($selected -gt 0)
+    Set-ButtonAvailability -Button $BtnDASelectAll -Available ($matched -gt 0)
+    Set-ButtonAvailability -Button $BtnDADeselectAll -Available $hasRows
+    Set-ButtonAvailability -Button $BtnDAExport -Available $hasRows
+    Set-ButtonAvailability -Button $BtnDAClear -Available $hasRows
+    $ChkDAKeepUserData.IsEnabled = (Get-SelectedTag $CmbDAAction) -eq 'FreshStart' -and -not $isBusy
+}
+
+function Update-DAView {
+    $selectedKeys = @($ListDADevices.SelectedItems | ForEach-Object { Get-DARowKey $_ })
+    $ListDADevices.SelectedItems.Clear()
+    $ListDADevices.Items.Clear()
+    foreach ($row in $script:DARows) {
+        if (-not (Test-DARowVisible $row)) { continue }
+        [void]$ListDADevices.Items.Add($row)
+        if ((Get-DARowKey $row) -in $selectedKeys) { [void]$ListDADevices.SelectedItems.Add($row) }
+    }
+    Update-DACounters
+}
+
+function Add-DARows {
+    param([object[]]$NewRows)
+    $existing = @{}
+    foreach ($row in $script:DARows) { $existing[(Get-DARowKey $row)] = $true }
+    $added = 0; $duplicates = 0
+    foreach ($row in @($NewRows | Where-Object { $_ -and $_.RecordType -eq 'Device' })) {
+        $key = Get-DARowKey $row
+        if ($existing.ContainsKey($key)) { $duplicates++; continue }
+        $existing[$key] = $true
+        $row | Add-Member -NotePropertyName Result -NotePropertyValue '' -Force
+        $script:DARows.Add($row)
+        $added++
+    }
+    Write-DeviceActionLog "Added $added row(s)$(if ($duplicates) { "; $duplicates duplicate(s) skipped" })." 'OK'
+    Update-DAView
+}
+
+function Start-DAResolve {
+    param(
+        [Parameter(Mandatory)][hashtable]$Parameters,
+        [Parameter(Mandatory)][string[]]$Scopes,
+        [Parameter(Mandatory)][System.Windows.Controls.Button]$PrimaryButton,
+        [string]$OverlayMessage = 'Looking up devices...'
+    )
+    if ($script:BusyButtonCounts.ContainsKey($BtnDARun.Name)) {
+        Write-DeviceActionLog 'Another device operation is still running.' 'WARN'
+        return
+    }
+    $script:DAResults = [System.Collections.Generic.List[object]]::new()
+    $worker = New-IntuneToolboxFeatureWorker -RelativePath 'Invoke-IntuneDeviceAction.ps1' -Parameters $Parameters `
+        -Scopes $Scopes -OutputAction { param($item) $script:DAResults.Add($item) }
+    $buttons = @($PrimaryButton) + @($script:DAButtons | Where-Object { $_ -ne $PrimaryButton })
+    Invoke-InBackground -Worker $worker -Buttons $buttons -BusyLabel 'Looking up...' -LogBox $TxtDeviceActionLog `
+        -LogScroll $DeviceActionLogScroll -DarkMode $script:IsDarkMode -OverlayMessage $OverlayMessage `
+        -OnComplete {
+            $rows = @($script:DAResults | Where-Object { $_.RecordType -eq 'Device' })
+            if ($rows.Count -eq 0) { Write-DeviceActionLog 'The lookup returned no devices.' 'WARN' }
+            else {
+                Add-DARows -NewRows $rows
+                $notMatched = @($rows | Where-Object { $_.MatchStatus -ne 'Found' }).Count
+                if ($notMatched) { Write-DeviceActionLog "$notMatched input(s) did not resolve to exactly one managed device; see the Details column." 'WARN' }
+            }
+            Update-DACounters
+        }
+}
+
+function Start-DAAction {
+    $action = Get-SelectedTag $CmbDAAction
+    $targets = @(Get-DASelectedRows)
+    if ($targets.Count -eq 0) { Write-DeviceActionLog 'Select at least one matched device.' 'WARN'; return }
+    $skipped = $ListDADevices.SelectedItems.Count - $targets.Count
+    $nonWindows = if ($action -eq 'FreshStart') { @($targets | Where-Object { $_.OperatingSystem -ne 'Windows' }).Count } else { 0 }
+    $preview = @($targets | Select-Object -First 15 | ForEach-Object { "  $($_.DeviceName) ($($_.OperatingSystem))" })
+    if ($targets.Count -gt 15) { $preview += "  ... and $($targets.Count - 15) more" }
+    $keepData = [bool]$ChkDAKeepUserData.IsChecked
+    $label = switch ($action) { 'Sync' { 'Sync' } 'Restart' { 'RESTART' } 'FreshStart' { 'FRESH START' } }
+    $warning = switch ($action) {
+        'Sync' { 'Each device is asked to check in with Intune now.' }
+        'Restart' { 'Devices will restart; signed-in users may lose unsaved work.' }
+        'FreshStart' { "WARNING: Windows will be reinstalled and apps removed. User data will be $(if ($keepData) { 'KEPT' } else { 'REMOVED' }). Back up required data first." }
+    }
+    $notes = @()
+    if ($skipped) { $notes += "$skipped selected row(s) are not matched and will be ignored." }
+    if ($nonWindows) { $notes += "$nonWindows non-Windows device(s) will be skipped by Fresh Start." }
+    $message = "$label $($targets.Count) device(s)?`n`n$($preview -join "`n")`n`n$warning`n$($notes -join "`n")`n`nRequests run when devices check in; acceptance does not mean completion. Continue?"
+    $icon = if ($action -eq 'Sync') { 'Question' } else { 'Warning' }
+    if ((Show-APMessage $message "Confirm bulk $($label.ToLower())" $icon 'YesNo' 'No') -ne 'Yes') {
+        Write-DeviceActionLog "$label cancelled." 'WARN'
+        return
+    }
+    if ($action -eq 'FreshStart' -and -not $ValidateOnly) {
+        Add-Type -AssemblyName Microsoft.VisualBasic
+        $typed = [Microsoft.VisualBasic.Interaction]::InputBox("Type FRESH START to confirm reinstalling Windows on $($targets.Count) device(s).", 'Confirm Fresh Start', '')
+        if ($typed -cne 'FRESH START') { Write-DeviceActionLog 'Fresh Start cancelled (confirmation text did not match).' 'WARN'; return }
+    }
+
+    $parameters = @{ Action = 'Run'; DeviceAction = $action; Device = $targets }
+    if ($keepData) { $parameters.KeepUserData = $true }
+    Write-DeviceActionLog "Requesting $action on $($targets.Count) device(s)..."
+    $script:DAResults = [System.Collections.Generic.List[object]]::new()
+    $worker = New-IntuneToolboxFeatureWorker -RelativePath 'Invoke-IntuneDeviceAction.ps1' -Parameters $parameters `
+        -Scopes @('DeviceManagementManagedDevices.Read.All', 'DeviceManagementManagedDevices.PrivilegedOperations.All') `
+        -OutputAction { param($item) $script:DAResults.Add($item) }
+    $buttons = @($BtnDARun) + @($script:DAButtons | Where-Object { $_ -ne $BtnDARun })
+    Invoke-InBackground -Worker $worker -Buttons $buttons -BusyLabel 'Requesting...' -LogBox $TxtDeviceActionLog `
+        -LogScroll $DeviceActionLogScroll -DarkMode $script:IsDarkMode -OverlayMessage "Requesting $action..." `
+        -OnComplete {
+            $results = @($script:DAResults | Where-Object { $_.RecordType -eq 'Result' })
+            foreach ($result in $results) {
+                foreach ($row in @($script:DARows | Where-Object { $_.Id -eq $result.Id })) {
+                    $row.Result = "$($result.DeviceAction): $($result.Status)"
+                    if ($result.Details) { $row.Details = $result.Details }
+                }
+            }
+            Update-DAView
+            $requested = @($results | Where-Object { $_.Status -eq 'Requested' }).Count
+            $summary = "Requested: $requested`nFailed or skipped: $($results.Count - $requested)`n`nMonitor completion in Intune. Requests are not proof that the action finished."
+            $resultIcon = if ($requested -ne $results.Count) { 'Warning' } else { 'Information' }
+            Show-APMessage $summary 'Device action requests finished' $resultIcon | Out-Null
+        }
+}
+
+$ListDADevices.Add_SelectionChanged({ Update-DACounters })
+$TxtDAFilter.Add_TextChanged({ Update-DAView })
+foreach ($filterCombo in @($CmbDAOsFilter, $CmbDAMatchFilter, $CmbDAComplianceFilter)) {
+    $filterCombo.Add_SelectionChanged({ Update-DAView })
+}
+$CmbDAAction.Add_SelectionChanged({ Update-DACounters })
+$CmbDASource.Add_SelectionChanged({
+    $source = [string](Get-SelectedTag $CmbDASource)
+    Show-Panel $PanelDAGroup ($source -eq 'Group')
+    Show-Panel $PanelDACsv ($source -eq 'Csv')
+    Show-Panel $PanelDAList ($source -eq 'List')
+})
+
+$BtnDASearchGroup.Add_Click({
+    $term = $TxtDAGroupSearch.Text.Trim()
+    if ($term.Length -eq 0) { Write-DeviceActionLog 'Enter a group search term.' 'WARN'; return }
+    Write-DeviceActionLog "Searching for groups matching '$term'..."
+    $ListDAGroups.Items.Clear()
+    $groupBag = [System.Collections.Concurrent.ConcurrentBag[object]]::new()
+    $groupOutputAction = { param($group) $groupBag.Add($group) }.GetNewClosure()
+    $groupWorker = New-IntuneToolboxFeatureWorker -RelativePath 'Search-IntuneAssignmentTargets.ps1' `
+        -Parameters @{ Action = 'Groups'; SearchTerm = $term } -Scopes @('Group.Read.All') -OutputAction $groupOutputAction
+    $_groupList = $ListDAGroups
+    $onGroupSearch = {
+        $_groupList.Items.Clear()
+        foreach ($group in $groupBag.ToArray() | Sort-Object DisplayName) { [void]$_groupList.Items.Add($group) }
+    }.GetNewClosure()
+    Invoke-InBackground -Worker $groupWorker -Buttons @($BtnDASearchGroup) -BusyLabel 'Searching...' `
+        -LogBox $TxtDeviceActionLog -LogScroll $DeviceActionLogScroll -DarkMode $script:IsDarkMode -OnComplete $onGroupSearch
+})
+
+$BtnDAAddGroup.Add_Click({
+    $group = $ListDAGroups.SelectedItem
+    if (-not $group) { Write-DeviceActionLog 'Search for and select a group first.' 'WARN'; return }
+    $parameters = @{ Action = 'Resolve'; GroupId = [string]$group.Id }
+    if ($ChkDAUserDevices.IsChecked) { $parameters.IncludeUserDevices = $true }
+    Write-DeviceActionLog "Adding members of '$($group.DisplayName)'..."
+    Start-DAResolve -Parameters $parameters -Scopes @('DeviceManagementManagedDevices.Read.All', 'Group.Read.All') `
+        -PrimaryButton $BtnDAAddGroup -OverlayMessage 'Reading group members and looking up devices...'
+})
+
+$BtnDAAddList.Add_Click({
+    $identifiers = @(Get-DAIdentifierInput $TxtDAList.Text)
+    if ($identifiers.Count -eq 0) { Write-DeviceActionLog 'Enter at least one device name, serial number or ID.' 'WARN'; return }
+    Write-DeviceActionLog "Looking up $($identifiers.Count) device identifier(s)..."
+    Start-DAResolve -Parameters @{ Action = 'Resolve'; Identifier = $identifiers } -Scopes $script:DAScopesRead -PrimaryButton $BtnDAAddList
+})
+
+$BtnDAImportCsv.Add_Click({
+    $dialog = New-Object Microsoft.Win32.OpenFileDialog
+    $dialog.Filter = 'CSV files (*.csv)|*.csv|Text files (*.txt)|*.txt|All files (*.*)|*.*'
+    $dialog.Title = 'Select a file with device names, serial numbers or IDs'
+    if (-not $dialog.ShowDialog($window)) { return }
+    try { $identifiers = @(Get-DACsvIdentifiers -Path $dialog.FileName) }
+    catch {
+        Write-DeviceActionLog "CSV import failed: $($_.Exception.Message)" 'ERR'
+        Show-APMessage "The file could not be read.`n`n$($_.Exception.Message)" 'Import failed' 'Warning' | Out-Null
+        return
+    }
+    if ($identifiers.Count -eq 0) { Write-DeviceActionLog 'The file contained no device identifiers.' 'WARN'; return }
+    $TxtDACsvFile.Text = "$(Split-Path $dialog.FileName -Leaf) - $($identifiers.Count) identifier(s)"
+    $TxtDACsvFile.ToolTip = $dialog.FileName
+    Write-DeviceActionLog "Looking up $($identifiers.Count) identifier(s) from $($dialog.FileName)..."
+    Start-DAResolve -Parameters @{ Action = 'Resolve'; Identifier = $identifiers } -Scopes $script:DAScopesRead `
+        -PrimaryButton $BtnDAImportCsv -OverlayMessage 'Looking up devices from CSV...'
+})
+
+$BtnDASelectAll.Add_Click({
+    $ListDADevices.SelectedItems.Clear()
+    foreach ($item in @($ListDADevices.Items | Where-Object { $_.MatchStatus -eq 'Found' })) { [void]$ListDADevices.SelectedItems.Add($item) }
+    Update-DACounters
+})
+
+$BtnDADeselectAll.Add_Click({ $ListDADevices.SelectedItems.Clear(); Update-DACounters })
+
+$BtnDAClear.Add_Click({
+    $script:DARows.Clear()
+    $TxtDACsvFile.Text = 'No CSV file loaded'
+    $TxtDACsvFile.ToolTip = $null
+    Update-DAView
+    Write-DeviceActionLog 'Device list cleared.'
+})
+
+$BtnDAExport.Add_Click({
+    $dialog = New-Object Microsoft.Win32.SaveFileDialog
+    $dialog.Filter = 'CSV files (*.csv)|*.csv'
+    $dialog.FileName = "DeviceActions_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+    if (-not $dialog.ShowDialog($window)) { return }
+    try {
+        $script:DARows | Select-Object Input, Source, Id, DeviceName, SerialNumber, AzureAdDeviceId, OperatingSystem,
+            UserPrincipalName, LastSync, Compliance, MatchStatus, Result, Details |
+            Export-Csv -LiteralPath $dialog.FileName -NoTypeInformation -Encoding UTF8
+        Write-DeviceActionLog "Exported $($script:DARows.Count) row(s) to $($dialog.FileName)." 'OK'
+    } catch { Write-DeviceActionLog "Export failed: $($_.Exception.Message)" 'ERR' }
+})
+
+$BtnDARun.Add_Click({ Start-DAAction })
+Update-DACounters
+
+#endregion Device Actions
 
 #region Tab 3 — Setting Search
 
@@ -5031,11 +5584,30 @@ if ($ValidateOnly) {
         'Features\Search-IntuneAuditEvents.ps1',
         'Features\Get-IntuneDuplicateDevices.ps1',
         'Features\Remove-IntuneDuplicateDevices.ps1',
+        'Features\Invoke-IntuneDeviceAction.ps1',
         'Shared\Get-IntuneDuplicateDeviceAnalysis.ps1'
     ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
     $missingFeatures = @($featurePaths | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
     [PSCustomObject]@{ Window = $window; FeaturePaths = $featurePaths; MissingFeatures = $missingFeatures; Connected = $script:IsConnected }
     return
 }
+
+# Open on the screen holding the mouse cursor, sized to fit its working area
+$window.WindowStartupLocation = 'Manual'
+$window.Add_SourceInitialized({
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        $area = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position).WorkingArea
+        $source = [System.Windows.PresentationSource]::FromVisual($window)
+        $toDip = $source.CompositionTarget.TransformFromDevice
+        $topLeft = $toDip.Transform([System.Windows.Point]::new($area.Left, $area.Top))
+        $size = $toDip.Transform([System.Windows.Point]::new($area.Width, $area.Height))
+        $window.Width = [Math]::Max($window.MinWidth, [Math]::Min($window.Width, $size.X * 0.92))
+        $window.Height = [Math]::Max($window.MinHeight, [Math]::Min($window.Height, $size.Y * 0.92))
+        $window.Left = $topLeft.X + ($size.X - $window.Width) / 2
+        $window.Top = $topLeft.Y + ($size.Y - $window.Height) / 2
+    }
+    catch { $window.WindowStartupLocation = 'CenterScreen' }
+})
 
 [void]$window.ShowDialog()

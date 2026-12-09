@@ -21,6 +21,7 @@ $sourcePaths = @(
     'Features\Rename-IntuneProfiles.ps1',
     'Features\Remove-IntuneProfiles.ps1',
     'Features\Invoke-AutopilotGroupTagOperation.ps1',
+    'Features\Invoke-IntuneDeviceAction.ps1',
     'Features\Search-IntuneAssignmentTargets.ps1',
     'Features\Search-IntuneSettings.ps1',
     'Features\Search-IntuneAuditEvents.ps1',
@@ -65,6 +66,10 @@ $global:IntuneMockState = @{
     MultiGroup = $false
     FailNextWrite = ''
     FailAssignmentRead = $false
+    FailAssignmentPageTwo = $false
+    EmptyAssignments = $false
+    AssignmentExtra = @()
+    IncompleteAssignmentRead = $false
 }
 function global:Get-MgContext {
     [PSCustomObject]@{ Account = 'tester@example.test'; TenantId = '11111111-1111-1111-1111-111111111111'; Scopes = @('DeviceManagementConfiguration.Read.All') }
@@ -86,17 +91,20 @@ function global:Invoke-MgGraphRequest {
     }
     if ($Uri -match '/assignments(\?|$)') {
         if ($global:IntuneMockState.FailAssignmentRead) { throw '403 Forbidden reading assignments' }
+        if ($global:IntuneMockState.IncompleteAssignmentRead) { return @{} }
+        if ($global:IntuneMockState.EmptyAssignments) { return @{ value = @() } }
         if ($global:IntuneMockState.MultiGroup) {
             if ($Uri -like '*page=2') {
-                return @{ value = @(
+                if ($global:IntuneMockState.FailAssignmentPageTwo) { throw '403 Forbidden reading second page' }
+                return @{ value = @(@(
                     @{ target = @{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'group-keep'; deviceAndAppManagementAssignmentFilterId = 'filter-keep'; deviceAndAppManagementAssignmentFilterType = 'exclude' } },
                     @{ target = @{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'group-2' } },
                     @{ target = @{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'group-1' } }
-                ) }
+                ) + $global:IntuneMockState.AssignmentExtra) }
             }
             return @{ value = @(
                 @{ source = 'direct'; target = @{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'group-1'; deviceAndAppManagementAssignmentFilterId = 'filter-old'; deviceAndAppManagementAssignmentFilterType = 'include' } },
-                @{ source = 'direct'; target = @{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'group-2' } },
+                @{ source = 'direct'; target = @{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'group-2'; deviceAndAppManagementAssignmentFilterId = 'filter-excluded'; deviceAndAppManagementAssignmentFilterType = 'include' } },
                 @{ source = 'policySets'; target = @{ '@odata.type' = '#microsoft.graph.groupAssignmentTarget'; groupId = 'group-policyset' } }
             ); '@odata.nextLink' = "${Uri}?page=2" }
         }
@@ -221,17 +229,25 @@ foreach ($apiType in @('configurationPolicies', 'deviceConfigurations', 'groupPo
             $payload = $posts[0].Body | ConvertFrom-Json
             $targetOdata = if ($direction -eq 'include') { '#microsoft.graph.groupAssignmentTarget' } else { '#microsoft.graph.exclusionGroupAssignmentTarget' }
             $newTargets = @($payload.assignments.target | Where-Object { $_.'@odata.type' -eq $targetOdata -and $_.groupId -in $multiGroups.Id })
-            $expectedCount = if ($action -eq 'Add') { 5 } else { 2 }
+            $expectedCount = if ($action -eq 'Add') { 5 } elseif ($direction -eq 'include') { 4 } else { 5 }
             Assert-IntuneTest ($multiResult[0].Status -eq 'OK' -and $posts.Count -eq 1 -and $posts[0].Uri -eq "$expectedBase/assign" -and
                 $payload.assignments.Count -eq $expectedCount -and $newTargets.Count -eq 2 -and
                 @($newTargets | Where-Object deviceAndAppManagementAssignmentFilterId -ne 'filter-new').Count -eq 0 -and
                 $payload.assignments.target.groupId -notcontains 'group-policyset') "$apiType $action $direction deduplicates all groups into one complete filtered assignment payload"
             $getCount = @($global:IntuneMockState.Requests | Where-Object Method -eq GET).Count
-            Assert-IntuneTest ($getCount -eq $(if ($action -eq 'Add') { 2 } else { 0 })) "$apiType $action reads every assignment page only when needed"
+            Assert-IntuneTest ($getCount -eq 2) "$apiType $action reads every assignment page"
             if ($action -eq 'Add') {
                 $kept = @($payload.assignments.target | Where-Object groupId -eq 'group-keep')
                 Assert-IntuneTest ($kept.Count -eq 1 -and $kept[0].deviceAndAppManagementAssignmentFilterId -eq 'filter-keep' -and
                     $kept[0].deviceAndAppManagementAssignmentFilterType -eq 'exclude') "$apiType Add preserves unrelated direct assignments and filters from later pages"
+            } else {
+                $keptType = if ($direction -eq 'include') { '#microsoft.graph.exclusionGroupAssignmentTarget' } else { '#microsoft.graph.groupAssignmentTarget' }
+                $keptTargets = @($payload.assignments.target | Where-Object { $_.'@odata.type' -eq $keptType })
+                $filteredId = if ($direction -eq 'include') { 'filter-excluded' } else { 'filter-keep' }
+                $filteredType = if ($direction -eq 'include') { 'include' } else { 'exclude' }
+                Assert-IntuneTest ($keptTargets.Count -eq $(if ($direction -eq 'include') { 2 } else { 3 }) -and
+                    @($keptTargets | Where-Object { $_.deviceAndAppManagementAssignmentFilterId -eq $filteredId -and $_.deviceAndAppManagementAssignmentFilterType -eq $filteredType }).Count -eq 1 -and
+                    @($payload.assignments.target | Where-Object { $_.'@odata.type' -eq $targetOdata -and $_.groupId -eq 'group-keep' }).Count -eq 0) "$apiType Replace $direction preserves only the opposite direction and its filters"
             }
         }
     }
@@ -246,26 +262,99 @@ foreach ($apiType in @('configurationPolicies', 'deviceConfigurations', 'groupPo
             $payload.assignments.Count -eq $expectedCount -and $payload.assignments.target.groupId -contains 'group-keep' -and
             $payload.assignments.target.groupId -notcontains 'group-policyset') "$apiType Remove $removeType removes all requested groups and preserves unrelated direct targets"
     }
+    $global:IntuneMockState.AssignmentExtra = @(
+        @{ target = @{ '@odata.type' = '#microsoft.graph.allDevicesAssignmentTarget'; deviceAndAppManagementAssignmentFilterId = 'filter-devices'; deviceAndAppManagementAssignmentFilterType = 'include' } },
+        @{ target = @{ '@odata.type' = '#microsoft.graph.allLicensedUsersAssignmentTarget' } }
+    )
+    foreach ($removeType in @('include', 'exclude', 'both')) {
+        $global:IntuneMockState.Requests.Clear()
+        $removed = @(& $assignmentPath -Profiles $testProfile -Action Remove -RemoveScope All -RemoveType $removeType -SkipGraphConnect -PassThru -Confirm:$false)
+        $posts = @($global:IntuneMockState.Requests | Where-Object Method -eq POST)
+        $payload = $posts[0].Body | ConvertFrom-Json
+        $targets = @($payload.assignments.target)
+        $expectedCount = switch ($removeType) { 'include' { 2 } 'exclude' { 5 } 'both' { 0 } }
+        $keptType = if ($removeType -eq 'include') { '#microsoft.graph.exclusionGroupAssignmentTarget' } else { '#microsoft.graph.groupAssignmentTarget' }
+        $expectedFilter = if ($removeType -eq 'include') { 'filter-excluded' } else { 'filter-devices' }
+        Assert-IntuneTest ($removed[0].Status -eq 'OK' -and $posts.Count -eq 1 -and $posts[0].Uri -eq "$expectedBase/assign" -and
+            $payload.assignments.Count -eq $expectedCount -and $targets.groupId -notcontains 'group-policyset' -and
+            ($removeType -eq 'both' -or
+                (@($targets | Where-Object { $_.'@odata.type' -eq $keptType }).Count -gt 0 -and
+                 @($targets | Where-Object deviceAndAppManagementAssignmentFilterId -eq $expectedFilter).Count -eq 1)) -and
+            ($removeType -ne 'exclude' -or
+                @($targets | Where-Object { $_.'@odata.type' -in @('#microsoft.graph.allDevicesAssignmentTarget', '#microsoft.graph.allLicensedUsersAssignmentTarget') }).Count -eq 2)) "$apiType all-target Remove $removeType preserves the opposite type, filters, and include target kinds"
+        Assert-IntuneTest (@($global:IntuneMockState.Requests | Where-Object Method -eq GET).Count -eq 2) "$apiType all-target Remove $removeType reads all pages"
+    }
+    $global:IntuneMockState.AssignmentExtra = @()
     foreach ($targetType in @('Users', 'Devices')) {
         $global:IntuneMockState.Requests.Clear()
         $allResult = @(& $assignmentPath -Profiles $testProfile -Action Replace -TargetType $targetType -SkipGraphConnect -PassThru -Confirm:$false)
         $payload = $global:IntuneMockState.LastBody | ConvertFrom-Json
         $expectedType = if ($targetType -eq 'Users') { '#microsoft.graph.allLicensedUsersAssignmentTarget' } else { '#microsoft.graph.allDevicesAssignmentTarget' }
-        Assert-IntuneTest ($allResult[0].Status -eq 'OK' -and $payload.assignments.Count -eq 1 -and
-            $payload.assignments[0].target.'@odata.type' -eq $expectedType) "$apiType All $targetType retains single-target behavior"
+        Assert-IntuneTest ($allResult[0].Status -eq 'OK' -and $payload.assignments.Count -eq 3 -and
+            @($payload.assignments.target | Where-Object { $_.'@odata.type' -eq $expectedType }).Count -eq 1 -and
+            @($payload.assignments.target | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.exclusionGroupAssignmentTarget' }).Count -eq 2) "$apiType All $targetType replaces includes and preserves exclusions"
     }
+    $global:IntuneMockState.AssignmentExtra = @(
+        @{ target = @{ '@odata.type' = '#microsoft.graph.allDevicesAssignmentTarget'; deviceAndAppManagementAssignmentFilterId = 'filter-devices'; deviceAndAppManagementAssignmentFilterType = 'include' } },
+        @{ target = @{ '@odata.type' = '#microsoft.graph.allLicensedUsersAssignmentTarget' } }
+    )
+    foreach ($direction in @('include', 'exclude')) {
+        $global:IntuneMockState.Requests.Clear()
+        $crossKindResult = @(& $assignmentPath -Profiles $testProfile -Action Replace -TargetType Group -TargetGroup $multiGroups[0] `
+            -IncludeExclude $direction -SkipGraphConnect -PassThru -Confirm:$false)
+        $targets = @(($global:IntuneMockState.LastBody | ConvertFrom-Json).assignments.target)
+        $allTargets = @($targets | Where-Object { $_.'@odata.type' -in @('#microsoft.graph.allDevicesAssignmentTarget', '#microsoft.graph.allLicensedUsersAssignmentTarget') })
+        Assert-IntuneTest ($crossKindResult[0].Status -eq 'OK' -and
+            $allTargets.Count -eq $(if ($direction -eq 'include') { 0 } else { 2 }) -and
+            ($direction -eq 'include' -or @($allTargets | Where-Object deviceAndAppManagementAssignmentFilterId -eq 'filter-devices').Count -eq 1)) "$apiType Replace $direction handles All Users and All Devices as includes regardless of filter"
+    }
+    $global:IntuneMockState.AssignmentExtra = @()
+    $global:IntuneMockState.MultiGroup = $false
+    $global:IntuneMockState.Requests.Clear()
+    $noAllMatch = @(& $assignmentPath -Profiles ([PSCustomObject]@{ Id = 'profile-1'; CurrentName = 'Test'; ApiType = 'configurationPolicies' }) `
+        -Action Remove -RemoveScope All -RemoveType exclude -SkipGraphConnect -PassThru -Confirm:$false)
+    Assert-IntuneTest ($noAllMatch[0].Status -eq 'OK' -and $noAllMatch[0].Message -like 'No matching*' -and
+        @($global:IntuneMockState.Requests | Where-Object Method -eq POST).Count -eq 0) 'All-target removal without matching assignments performs no write'
+    $clearedIncludes = @(& $assignmentPath -Profiles ([PSCustomObject]@{ Id = 'profile-1'; CurrentName = 'Test'; ApiType = 'configurationPolicies' }) `
+        -Action Remove -RemoveScope All -RemoveType include -SkipGraphConnect -PassThru -Confirm:$false)
+    Assert-IntuneTest ($clearedIncludes[0].Status -eq 'OK' -and ($global:IntuneMockState.LastBody | ConvertFrom-Json).assignments.Count -eq 0) 'Selective removal sends an empty array when the last direct assignment matches'
+    $global:IntuneMockState.MultiGroup = $true
+    foreach ($failureCase in @('read', 'late-page', 'incomplete', 'unknown', 'unsafe', 'filter')) {
+        $global:IntuneMockState.Requests.Clear()
+        $global:IntuneMockState.FailAssignmentRead = $failureCase -eq 'read'
+        $global:IntuneMockState.FailAssignmentPageTwo = $failureCase -eq 'late-page'
+        $global:IntuneMockState.IncompleteAssignmentRead = $failureCase -eq 'incomplete'
+        $global:IntuneMockState.AssignmentExtra = switch ($failureCase) {
+            'unknown' { @(@{ target = @{ '@odata.type' = '#microsoft.graph.unknownAssignmentTarget' } }) }
+            'unsafe' { @(@{ target = @{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'unsafe'; extraProperty = 'value' } }) }
+            'filter' { @(@{ target = @{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'unsafe'; deviceAndAppManagementAssignmentFilterId = 'filter-without-type' } }) }
+            default { @() }
+        }
+        $failedRemove = @(& $assignmentPath -Profiles $testProfile -Action Remove -RemoveScope All -RemoveType include -SkipGraphConnect -PassThru -Confirm:$false)
+        Assert-IntuneTest ($failedRemove[0].Status -eq 'Failed' -and $failedRemove[0].Error -and
+            @($global:IntuneMockState.Requests | Where-Object Method -eq POST).Count -eq 0) "All-target selective Remove $failureCase failure prevents writes"
+    }
+    $global:IntuneMockState.FailAssignmentRead = $false
+    $global:IntuneMockState.FailAssignmentPageTwo = $false
+    $global:IntuneMockState.IncompleteAssignmentRead = $false
+    $global:IntuneMockState.AssignmentExtra = @()
     $removedAll = @(& $assignmentPath -Profiles $testProfile -Action Remove -RemoveScope All -SkipGraphConnect -PassThru -Confirm:$false)
     Assert-IntuneTest ($removedAll[0].Status -eq 'OK' -and ($global:IntuneMockState.LastBody | ConvertFrom-Json).assignments.Count -eq 0) "$apiType Remove All submits an empty assignment array"
     $global:IntuneMockState.Requests.Clear()
     $preview = @(& $assignmentPath -Profiles $testProfile -Action Replace -TargetType Group -TargetGroup $multiGroups -WhatIf -SkipGraphConnect -PassThru)
+    $removePreview = @(& $assignmentPath -Profiles $testProfile -Action Remove -RemoveScope All -RemoveType include -WhatIf -SkipGraphConnect -PassThru)
     $renamePreview = @(& $renamePath -Profiles $testProfile -Prefix 'Preview ' -WhatIf -SkipGraphConnect -PassThru)
     $deletePreview = @(& $deletePath -Profiles $testProfile -WhatIf -SkipGraphConnect -PassThru)
-    Assert-IntuneTest ($preview[0].Status -eq 'WhatIf' -and $renamePreview[0].Status -eq 'WhatIf' -and
+    Assert-IntuneTest ($preview[0].Status -eq 'WhatIf' -and $removePreview[0].Status -eq 'WhatIf' -and $renamePreview[0].Status -eq 'WhatIf' -and
         $deletePreview[0].Status -eq 'WhatIf' -and $global:IntuneMockState.Requests.Count -eq 0) "$apiType WhatIf performs no Graph calls for assignment, rename, or delete"
 }
 $global:IntuneMockState.Requests.Clear()
 $singleGroupResult = @(& $assignmentPath -Profiles $testProfile -Action Replace -TargetType Group -TargetGroup $multiGroups[0] -SkipGraphConnect -PassThru -Confirm:$false)
-Assert-IntuneTest ($singleGroupResult[0].Status -eq 'OK' -and ($global:IntuneMockState.LastBody | ConvertFrom-Json).assignments.Count -eq 1) 'Existing single TargetGroup argument remains supported'
+Assert-IntuneTest ($singleGroupResult[0].Status -eq 'OK' -and ($global:IntuneMockState.LastBody | ConvertFrom-Json).assignments.Count -eq 3) 'Existing single TargetGroup argument remains supported with exclusions preserved'
+$global:IntuneMockState.EmptyAssignments = $true
+$emptyResult = @(& $assignmentPath -Profiles $testProfile -Action Replace -TargetType Group -TargetGroup $multiGroups[0] -SkipGraphConnect -PassThru -Confirm:$false)
+$global:IntuneMockState.EmptyAssignments = $false
+Assert-IntuneTest ($emptyResult[0].Status -eq 'OK' -and ($global:IntuneMockState.LastBody | ConvertFrom-Json).assignments.Count -eq 1) 'Replace assigns the new target when no assignments exist'
 $singleRemove = @(& $assignmentPath -Profiles $testProfile -Action Remove -RemoveScope Group -RemoveGroup $multiGroups[0] -SkipGraphConnect -PassThru -Confirm:$false)
 Assert-IntuneTest ($singleRemove[0].Status -eq 'OK' -and ($global:IntuneMockState.LastBody | ConvertFrom-Json).assignments.Count -eq 3) 'Existing single RemoveGroup argument remains supported'
 $global:IntuneMockState.Requests.Clear()
@@ -277,7 +366,9 @@ foreach ($badParameters in @(
     @{ Action = 'Remove'; RemoveScope = 'Group'; RemoveGroup = @() },
     @{ Action = 'Remove'; RemoveScope = 'Group'; RemoveGroup = @{ DisplayName = 'Missing ID' } },
     @{ Action = 'Add' },
-    @{ Action = 'Add'; TargetType = 'Users'; FilterMode = 'include' }
+    @{ Action = 'Add'; TargetType = 'Users'; FilterMode = 'include' },
+    @{ Action = 'Replace'; TargetType = 'Users'; IncludeExclude = 'exclude' },
+    @{ Action = 'Replace'; TargetType = 'Devices'; IncludeExclude = 'exclude' }
 )) {
     $global:IntuneMockState.Requests.Clear()
     $rejected = $false
@@ -291,6 +382,26 @@ $readFailure = @(& $assignmentPath -Profiles $testProfile -Action Add -TargetTyp
 $global:IntuneMockState.FailAssignmentRead = $false
 Assert-IntuneTest ($readFailure[0].Status -eq 'Failed' -and $readFailure[0].Error -like '*Forbidden*' -and
     @($global:IntuneMockState.Requests | Where-Object Method -eq POST).Count -eq 0) 'Failed assignment reads prevent destructive partial writes'
+foreach ($failureCase in @('read', 'late-page', 'incomplete', 'unknown', 'unsafe', 'filter')) {
+    $global:IntuneMockState.Requests.Clear()
+    $global:IntuneMockState.FailAssignmentRead = $failureCase -eq 'read'
+    $global:IntuneMockState.FailAssignmentPageTwo = $failureCase -eq 'late-page'
+    $global:IntuneMockState.IncompleteAssignmentRead = $failureCase -eq 'incomplete'
+    $global:IntuneMockState.AssignmentExtra = switch ($failureCase) {
+        'unknown' { @(@{ target = @{ '@odata.type' = '#microsoft.graph.unknownAssignmentTarget' } }) }
+        'unsafe' { @(@{ target = @{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'unsafe'; extraProperty = 'value' } }) }
+        'filter' { @(@{ target = @{ '@odata.type' = '#microsoft.graph.exclusionGroupAssignmentTarget'; groupId = 'unsafe'; deviceAndAppManagementAssignmentFilterId = 'filter-without-type' } }) }
+        default { @() }
+    }
+    $failedReplace = @(& $assignmentPath -Profiles $testProfile -Action Replace -TargetType Group -TargetGroup $multiGroups `
+        -SkipGraphConnect -PassThru -Confirm:$false)
+    Assert-IntuneTest ($failedReplace[0].Status -eq 'Failed' -and $failedReplace[0].Error -and
+        @($global:IntuneMockState.Requests | Where-Object Method -eq POST).Count -eq 0) "Replace $failureCase failure prevents writes"
+}
+$global:IntuneMockState.FailAssignmentRead = $false
+$global:IntuneMockState.FailAssignmentPageTwo = $false
+$global:IntuneMockState.IncompleteAssignmentRead = $false
+$global:IntuneMockState.AssignmentExtra = @()
 $global:IntuneMockState.Requests.Clear()
 $global:IntuneMockState.FailNextWrite = '503 ServiceUnavailable'
 $retried = @(& $assignmentPath -Profiles $testProfile -Action Replace -TargetType Group -TargetGroup $multiGroups -SkipGraphConnect -PassThru -Confirm:$false)
@@ -471,6 +582,12 @@ $auditTestRows = @(& {
 
 $ui = . (Join-Path $toolboxRoot 'Invoke-IntuneToolbox-GUI.ps1') -ValidateOnly
 Assert-IntuneTest (-not $ui.Connected -and $ui.MissingFeatures.Count -eq 0) 'ValidateOnly builds disconnected UI and resolves all feature paths'
+$sourceVisibility = @(foreach ($index in 0..3) {
+    $CmbDASource.SelectedIndex = $index
+    ($PanelDAGroup, $PanelDACsv, $PanelDAList | ForEach-Object { [string]$_.Visibility }) -join ','
+})
+Assert-IntuneTest (($sourceVisibility -join '|') -eq 'Collapsed,Collapsed,Collapsed|Visible,Collapsed,Collapsed|Collapsed,Visible,Collapsed|Collapsed,Collapsed,Visible') 'Device Actions shows only the input panel for the chosen source'
+$CmbDASource.SelectedIndex = 0
 $taskbarHandle = [Windows.Interop.WindowInteropHelper]::new($ui.Window).Handle
 Assert-IntuneTest ($ui.Window.Icon -and [ToolboxTaskbar.WindowProperties]::Read($taskbarHandle, 5) -eq 'BlomqvistDK.IntuneToolbox' -and [ToolboxTaskbar.WindowProperties]::Read($taskbarHandle, 4) -eq 'Intune Toolbox') 'Intune GUI has its own icon and window taskbar identity'
 $otherWindow = [Windows.Window]::new()
@@ -929,6 +1046,17 @@ try {
     Assert-IntuneTest ($ListQueuedGroups.Items.Count -eq 2 -and $BtnAssignExecute.IsEnabled) 'Remove selected edits the assignment queue without requiring other rows to be highlighted'
     $ComboAction.SelectedIndex = 1
     Assert-IntuneTest ((Get-AssignmentParameters).TargetGroup.Count -eq 2 -and $BtnAssignExecute.IsEnabled) 'Replace uses the entire persistent assignment queue'
+    $impact = Get-AssignmentReplaceImpact 'include'
+    Assert-IntuneTest ($impact -like '*direct include assignments will be replaced*' -and
+        $impact -like '*other type will be preserved*' -and $impact -like '*existing filter*') 'Replace confirmation describes direction-wide replacement and preservation'
+    $ComboIncludeExclude.SelectedIndex = 1
+    foreach ($index in @(0, 1)) {
+        $ComboTargetType.SelectedIndex = $index
+        Assert-IntuneTest (-not $BtnAssignExecute.IsEnabled) 'Exclude Replace with All Users or All Devices is disabled'
+    }
+    $ComboTargetType.SelectedIndex = 2
+    Assert-IntuneTest ($BtnAssignExecute.IsEnabled) 'Exclude Replace with a queued group remains enabled'
+    $ComboIncludeExclude.SelectedIndex = 0
     $ComboAction.SelectedIndex = 2
     Assert-IntuneTest (-not $BtnAssignExecute.IsEnabled) 'Group Remove requires its own independent queue'
     $ListRemoveGroups.SelectAll()
@@ -942,7 +1070,20 @@ try {
     $BtnUnqueueRemoveGroups.RaiseEvent([System.Windows.RoutedEventArgs]::new($buttonClick))
     Assert-IntuneTest ($ListQueuedRemoveGroups.Items.Count -eq 0 -and -not $BtnAssignExecute.IsEnabled) 'Removing all queued removal groups disables Apply'
     $ComboRemoveScope.SelectedIndex = 1
-    Assert-IntuneTest ($BtnAssignExecute.IsEnabled -and -not (Get-AssignmentParameters).ContainsKey('RemoveGroup')) 'Remove All needs no queued groups'
+    foreach ($typeIndex in @(0, 1, 2)) {
+        $ComboRemoveType.SelectedIndex = $typeIndex
+        $allSnapshot = Get-AssignmentParameters
+        $expectedType = @('include', 'exclude', 'both')[$typeIndex]
+        $detail = Get-AssignmentRemoveTargetDetail $allSnapshot
+        Assert-IntuneTest ($BtnAssignExecute.IsEnabled -and $allSnapshot.RemoveType -eq $expectedType -and
+            -not $allSnapshot.ContainsKey('RemoveGroup') -and [System.Windows.Controls.Grid]::GetRow($ComboRemoveType.Parent) -eq 1 -and
+            [System.Windows.Controls.Grid]::GetRow($PanelRemoveGroup) -eq 2 -and $PanelRemoveGroup.Parent.RowDefinitions.Count -eq 3 -and
+            (($expectedType -eq 'both' -and $detail -eq 'ALL direct assignments') -or
+             ($expectedType -ne 'both' -and $detail -eq "ALL direct $expectedType assignments"))) "All-target Remove exposes $expectedType and confirms its exact scope"
+    }
+    $ComboRemoveType.SelectedIndex = -1
+    Assert-IntuneTest (-not $BtnAssignExecute.IsEnabled) 'All-target Remove requires an assignment type'
+    $ComboRemoveType.SelectedIndex = 1
     $ComboRemoveScope.SelectedIndex = 0
     $ListRemoveGroups.SelectAll()
     $BtnQueueRemoveGroups.RaiseEvent([System.Windows.RoutedEventArgs]::new($buttonClick))
@@ -1432,6 +1573,55 @@ foreach ($index in 1..3) { [PSCustomObject]@{ Name = "$Name-$index"; SkipGraphCo
     Clear-DuplicateReport 'Test complete'
     $script:GraphState.ExpectedTenant = ''
 } finally { $ui.Window.Close() }
+
+$originalGraphRequest = (Get-Command Invoke-MgGraphRequest -CommandType Function).ScriptBlock
+$global:DeviceActionMock = @{ Requests = [System.Collections.Generic.List[object]]::new() }
+function global:Invoke-MgGraphRequest {
+    [CmdletBinding()]
+    param($Method, $Uri, $Body, $ContentType, $Headers)
+    $global:DeviceActionMock.Requests.Add([PSCustomObject]@{ Method = $Method; Uri = [string]$Uri; Body = $Body })
+    if ($Method -eq 'POST') { return @{} }
+    $decoded = [uri]::UnescapeDataString([string]$Uri)
+    $device = { param($id, $name, $os) @{ id = $id; deviceName = $name; operatingSystem = $os; serialNumber = "SN-$name"; azureADDeviceId = "aad-$id" } }
+    if ($decoded -match "serialNumber eq 'DUP'") { return @{ value = @((& $device 'id-1' 'A' 'Windows'), (& $device 'id-2' 'B' 'Windows')) } }
+    if ($decoded -match "deviceName eq 'PC-001'") { return @{ value = @(& $device '11111111-1111-1111-1111-111111111111' 'PC-001' 'Windows') } }
+    if ($decoded -match "azureADDeviceId eq 'aad-member'") { return @{ value = @(& $device '22222222-2222-2222-2222-222222222222' 'MEMBER' 'Windows') } }
+    if ($decoded -match 'filter=') { return @{ value = @() } }
+    if ($decoded -match 'transitiveMembers/microsoft.graph.device') { return @{ value = @(@{ id = 'obj-1'; deviceId = 'aad-member'; displayName = 'MEMBER' }) } }
+    if ($decoded -match 'managedDevices/33333333-3333-3333-3333-333333333333') { return (& $device '33333333-3333-3333-3333-333333333333' 'MAC-1' 'macOS') }
+    if ($decoded -match 'managedDevices/11111111-1111-1111-1111-111111111111') { return (& $device '11111111-1111-1111-1111-111111111111' 'PC-001' 'Windows') }
+    return @{ value = @() }
+}
+try {
+    $deviceActionPath = Join-Path $toolboxRoot 'Features\Invoke-IntuneDeviceAction.ps1'
+    $resolved = @(& $deviceActionPath -Action Resolve -Identifier 'PC-001', 'pc-001', 'DUP', 'missing' -SkipGraphConnect)
+    Assert-IntuneTest ($resolved.Count -eq 3) 'Device action resolve de-duplicates repeated identifiers'
+    Assert-IntuneTest (($resolved | Where-Object Input -eq 'PC-001').MatchStatus -eq 'Found') 'Device action resolves a device name'
+    Assert-IntuneTest (($resolved | Where-Object Input -eq 'DUP').MatchStatus -eq 'Ambiguous') 'Device action flags ambiguous matches as not actionable'
+    Assert-IntuneTest (($resolved | Where-Object Input -eq 'missing').MatchStatus -eq 'NotFound') 'Device action reports unmatched identifiers'
+    $guidResolved = @(& $deviceActionPath -Action Resolve -Identifier '22222222-2222-2222-2222-222222222222' -SkipGraphConnect)
+    Assert-IntuneTest ($guidResolved.Count -eq 1 -and $guidResolved[0].MatchStatus -eq 'NotFound') 'Device action treats GUID input as an ID lookup rather than a name'
+    $groupRows = @(& $deviceActionPath -Action Resolve -GroupId '44444444-4444-4444-4444-444444444444' -SkipGraphConnect)
+    Assert-IntuneTest ($groupRows.Count -eq 1 -and $groupRows[0].MatchStatus -eq 'Found' -and $groupRows[0].DeviceName -eq 'MEMBER') 'Device action maps Entra group device members to managed devices'
+
+    $global:DeviceActionMock.Requests.Clear()
+    $targets = @([PSCustomObject]@{ Id = '11111111-1111-1111-1111-111111111111'; DeviceName = 'PC-001' },
+        [PSCustomObject]@{ Id = '11111111-1111-1111-1111-111111111111'; DeviceName = 'PC-001' },
+        [PSCustomObject]@{ Id = '33333333-3333-3333-3333-333333333333'; DeviceName = 'MAC-1' })
+    $syncResults = @(& $deviceActionPath -Action Run -DeviceAction Sync -Device $targets -SkipGraphConnect -Confirm:$false)
+    $posts = @($global:DeviceActionMock.Requests | Where-Object Method -eq 'POST')
+    Assert-IntuneTest ($posts.Count -eq 2 -and $posts[0].Uri -like '*/syncDevice') 'Device action sync posts syncDevice once per unique device'
+    Assert-IntuneTest (($syncResults | Where-Object Status -eq 'Skipped').Details -eq 'Duplicate selection.') 'Device action skips duplicate selections'
+    $global:DeviceActionMock.Requests.Clear()
+    $freshResults = @(& $deviceActionPath -Action Run -DeviceAction FreshStart -Device $targets[2] -SkipGraphConnect -Confirm:$false)
+    Assert-IntuneTest ($freshResults[0].Status -eq 'Skipped' -and @($global:DeviceActionMock.Requests | Where-Object Method -eq 'POST').Count -eq 0) 'Device action Fresh Start never sends a request to non-Windows devices'
+    $global:DeviceActionMock.Requests.Clear()
+    & $deviceActionPath -Action Run -DeviceAction Restart -Device $targets[0] -SkipGraphConnect -WhatIf | Out-Null
+    Assert-IntuneTest (@($global:DeviceActionMock.Requests | Where-Object Method -eq 'POST').Count -eq 0) 'Device action WhatIf sends no write requests'
+} finally {
+    Set-Item -Path Function:\global:Invoke-MgGraphRequest -Value $originalGraphRequest
+    Remove-Variable DeviceActionMock -Scope Global
+}
 
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('Intune Toolbox Tests ' + [guid]::NewGuid().ToString('N'))
 $portableRoot = Join-Path $temporaryRoot 'Copied Toolbox'

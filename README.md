@@ -110,6 +110,7 @@ Optional succeeded counts remain available for the existing profile types. Admin
 $groups = & .\Features\Search-IntuneAssignmentTargets.ps1 -Action Groups -SearchTerm 'Pilot' -PassThru
 & .\Features\Invoke-IntuneProfileAssignment.ps1 -Profiles $profiles -Action Add -TargetType Group -TargetGroup $groups -WhatIf -PassThru
 & .\Features\Invoke-IntuneProfileAssignment.ps1 -Profiles $profiles -Action Remove -RemoveScope Group -RemoveType both -RemoveGroup $groups -WhatIf -PassThru
+& .\Features\Invoke-IntuneProfileAssignment.ps1 -Profiles $profiles -Action Remove -RemoveScope All -RemoveType include -WhatIf -PassThru
 ```
 
 `-Action` accepts `Add`, `Replace`, or `Remove`. Review the groups returned by a search before applying changes; remove `-WhatIf` only when ready.
@@ -122,7 +123,7 @@ In the GUI:
 4. Use **Remove selected** or **Clear** to edit the queue. Assignment and group-removal queues are separate; form reset clears both.
 5. Click **Apply assignment**. It uses **every queued group**, regardless of highlighted rows. Profiles must still be selected. A single include/exclude choice and optional device filter apply to all groups in an Add/Replace run.
 
-Add preserves unrelated direct assignments. Replace replaces **all direct assignments** with the complete new target set in one request per profile, not one request per group. Group-specific Remove affects only the queued groups and selected include/exclude/both assignment types. **Remove ALL assignments** does not require queued groups and clears all direct assignments. Policy Set-owned assignments are excluded from submitted assignment payloads.
+Add preserves unrelated direct assignments. Replace replaces **all direct assignments of the selected Include/Exclude type** with the complete new target set in one request per profile, preserving the other type and its filters. Matching ignores the old target kind and filter: All Users, All Devices, and included groups are all include assignments. Exclude Replace requires a group target. Replace stops for a profile without writing if existing assignments cannot be read or safely preserved. Group-specific Remove affects only the queued groups and selected include/exclude/both types. **Remove from all targets** needs no group queue and removes the selected type across all direct targets; select **Both** to clear all direct assignments. The GUI's Remove type defaults to **Exclude** and stays selected when switching scopes. All Users and All Devices count as include targets. Selective all-target removal preserves the other type and its filters, and stops without writing if existing assignments cannot be read or safely preserved. These operations are not atomic across profiles, and changes made between the read and write may be overwritten. Policy Set-owned assignments are excluded from submitted assignment payloads.
 
 The GUI confirms the target groups and affected profile count before writes. Queues remain available after an operation for reuse.
 
@@ -248,6 +249,16 @@ $report = & .\Features\Search-IntuneAuditEvents.ps1 -Target 'Pilot' -AsReport -P
 ```
 
 See Microsoft's [audit API reference](https://learn.microsoft.com/en-us/graph/api/intune-auditing-auditevent-list?view=graph-rest-beta) and [Intune audit access documentation](https://learn.microsoft.com/en-us/intune/intune-service/fundamentals/monitor-audit-logs).
+
+### Device Actions
+
+Open **Device Actions** (under DEVICES) to run **Sync**, **Restart**, or **Fresh Start (Windows)** on many managed devices at once. Pick a **Device source** from the dropdown (only that source's inputs are shown) and add devices; repeat with other sources to combine them. Rows are de-duplicated by Intune device ID. A filter row above the list narrows the view by text, operating system, match result, or compliance; actions only apply to selected, visible rows:
+
+- **Entra group** – search for a group and choose **Add members**. Transitive device members are mapped to their Intune records; tick **Include users' devices** to also add the managed devices of user members.
+- **CSV file** – a column named `DeviceName`, `SerialNumber`, `DeviceId`, `IntuneDeviceId` or `Identifier` (comma or semicolon delimited), or a headerless single column.
+- **Device list** – paste names, serial numbers, or IDs separated by new lines, commas, or semicolons.
+
+Each value is auto-detected: a GUID is matched as an Intune or Entra device ID; anything else is matched as a serial number, then a device name. Inputs that match no device or more than one device are shown as `NotFound`/`Ambiguous` and cannot be selected for an action. Select the matched rows, choose an action, and confirm. Restart and Fresh Start show a warning; Fresh Start also requires typing `FRESH START`, skips non-Windows devices, and removes user data unless **Keep user data** is ticked. Requests are queued in Intune and run when each device checks in, so `Requested` does not mean completed. Results appear per row and can be exported to CSV. Required Graph permissions: `DeviceManagementManagedDevices.Read.All`, `DeviceManagementManagedDevices.PrivilegedOperations.All`, and `Group.Read.All` for group lookups. The same feature runs from the command line with `Features\Invoke-IntuneDeviceAction.ps1` (`-Action Resolve` / `-Action Run`, supports `-WhatIf`).
 
 ### Duplicate Windows Devices
 

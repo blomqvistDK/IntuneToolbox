@@ -381,7 +381,7 @@ $mock.Assignments.Clear()
 
 $ui = . (Join-Path $root 'Invoke-IntuneToolbox-GUI.ps1') -ValidateOnly
 try {
-    Assert-AppTest ($ui.MissingFeatures.Count -eq 0 -and $MainTabs.Items.Count -eq 6 -and $MainTabs.Items[5].Header -eq 'App Management') 'App page is appended without changing existing navigation indexes'
+    Assert-AppTest ($ui.MissingFeatures.Count -eq 0 -and $MainTabs.Items.Count -eq 7 -and $MainTabs.Items[5].Header -eq 'App Management' -and $MainTabs.Items[6].Header -eq 'Device Actions') 'App page is appended without changing existing navigation indexes'
     $ui.Window.FindName('NavAppManagement').IsChecked = $true
     Assert-AppTest ($MainTabs.SelectedIndex -eq 5 -and $TxtPageTitle.Text -eq 'App Management') 'App navigation selects the new page'
     Assert-AppTest ((Get-SelectedTag $AppUI.ComboAppTarget) -eq 'Devices' -and

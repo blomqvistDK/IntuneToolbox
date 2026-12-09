@@ -31,9 +31,12 @@ begin {
     }
 
     function Get-DirectAssignments {
-        param([string]$Uri)
+        param([string]$Uri, [switch]$RequireComplete)
         do {
             $response = Invoke-MgGraphRequest -Uri $Uri -Method GET -ErrorAction Stop
+            if ($RequireComplete -and $null -eq $response.value) {
+                throw 'Assignment read returned an incomplete response; no assignments were changed.'
+            }
             foreach ($assignment in @($response.value)) {
                 if (-not $assignment.source -or $assignment.source -eq 'direct') { $assignment }
             }
@@ -42,7 +45,24 @@ begin {
     }
 
     function ConvertTo-AssignmentPayload {
-        param([object]$Assignment)
+        param([object]$Assignment, [switch]$RequireSafe)
+        if ($RequireSafe) {
+            $targetProperties = if ($Assignment.target -is [System.Collections.IDictionary]) {
+                @($Assignment.target.Keys)
+            } else { @($Assignment.target.PSObject.Properties.Name) }
+            $unsupported = @($targetProperties | Where-Object {
+                $_ -notin @('@odata.type', 'groupId', 'deviceAndAppManagementAssignmentFilterId', 'deviceAndAppManagementAssignmentFilterType')
+            })
+            if ($unsupported.Count) {
+                throw "Cannot safely preserve assignment target properties: $($unsupported -join ', ')."
+            }
+            $filterId = [string]$Assignment.target.deviceAndAppManagementAssignmentFilterId
+            $filterType = [string]$Assignment.target.deviceAndAppManagementAssignmentFilterType
+            if (($filterId -and $filterType -notin @('include', 'exclude')) -or
+                (-not $filterId -and $filterType -and $filterType -ne 'none')) {
+                throw 'Cannot safely preserve an assignment with incomplete or unsupported filter information.'
+            }
+        }
         $target = [ordered]@{ '@odata.type' = $Assignment.target.'@odata.type' }
         if ($Assignment.target.groupId) { $target.groupId = $Assignment.target.groupId }
         if ($Assignment.target.deviceAndAppManagementAssignmentFilterId -and
@@ -54,8 +74,28 @@ begin {
         @{ target = $target }
     }
 
+    function Get-AssignmentDirection {
+        param([object]$Assignment)
+        $type = [string]$Assignment.target.'@odata.type'
+        $direction = switch ($type) {
+            '#microsoft.graph.groupAssignmentTarget' { 'include' }
+            '#microsoft.graph.allLicensedUsersAssignmentTarget' { 'include' }
+            '#microsoft.graph.allDevicesAssignmentTarget' { 'include' }
+            '#microsoft.graph.exclusionGroupAssignmentTarget' { 'exclude' }
+            default { throw "Cannot safely classify assignment target type '$type'." }
+        }
+        if ($type -in @('#microsoft.graph.groupAssignmentTarget', '#microsoft.graph.exclusionGroupAssignmentTarget') -and
+            [string]::IsNullOrWhiteSpace([string]$Assignment.target.groupId)) {
+            throw "Cannot safely process assignment target '$type' without a group ID."
+        }
+        return $direction
+    }
+
     if ($Action -in @('Add', 'Replace')) {
         if (-not $TargetType) { throw 'An assignment target type is required.' }
+        if ($Action -eq 'Replace' -and $IncludeExclude -eq 'exclude' -and $TargetType -ne 'Group') {
+            throw 'Exclude Replace requires a group target; All Users and All Devices are include targets.'
+        }
         if ($FilterMode -ne 'None' -and [string]::IsNullOrWhiteSpace([string]$AssignmentFilter.Id)) {
             throw 'An assignment filter with a non-empty Id is required when FilterMode is enabled.'
         }
@@ -64,7 +104,9 @@ begin {
         $RemoveGroup = @(Get-UniqueAssignmentGroups -Groups $RemoveGroup)
     }
     $targetName = if ($Action -eq 'Remove') {
-        if ($RemoveScope -eq 'All') { 'all direct assignments' }
+        if ($RemoveScope -eq 'All') {
+            if ($RemoveType -eq 'both') { 'all direct assignments' } else { "all direct $RemoveType assignments" }
+        }
         else { "$RemoveType assignments for $($RemoveGroup.Count) group(s): $($RemoveGroup.DisplayName -join ', ')" }
     } elseif ($TargetType -eq 'Group') {
         "$($TargetGroup.Count) group(s): $($TargetGroup.DisplayName -join ', ')"
@@ -126,6 +168,14 @@ process {
                             } | ForEach-Object {
                                 ConvertTo-AssignmentPayload -Assignment $_
                             })
+                        } else {
+                            $existing = @(Get-DirectAssignments -Uri $assignmentsUri -RequireComplete)
+                            foreach ($assignment in $existing) {
+                                $direction = Get-AssignmentDirection -Assignment $assignment
+                                if ($direction -ne $IncludeExclude) {
+                                    $assignments += ConvertTo-AssignmentPayload -Assignment $assignment -RequireSafe
+                                }
+                            }
                         }
                         $assignments += $newAssignments
                         $body = @{ assignments = $assignments } | ConvertTo-Json -Depth 10
@@ -133,11 +183,23 @@ process {
                         return "Assigned $targetName"
                     }
 
-                    $direct = @(Get-DirectAssignments -Uri $assignmentsUri)
+                    $direct = @(Get-DirectAssignments -Uri $assignmentsUri -RequireComplete:($RemoveScope -eq 'All' -and $RemoveType -ne 'both'))
                     if ($RemoveScope -eq 'All') {
                         if (-not $direct.Count) { return 'No direct assignments found' }
-                        Invoke-MgGraphRequest -Method POST -Uri $assignUri -Body (@{ assignments = @() } | ConvertTo-Json -Depth 5) -ContentType 'application/json' -ErrorAction Stop | Out-Null
-                        return 'All direct assignments removed'
+                        if ($RemoveType -eq 'both') {
+                            Invoke-MgGraphRequest -Method POST -Uri $assignUri -Body (@{ assignments = @() } | ConvertTo-Json -Depth 5) -ContentType 'application/json' -ErrorAction Stop | Out-Null
+                            return 'All direct assignments removed'
+                        }
+                        $updated = @()
+                        foreach ($assignment in $direct) {
+                            $direction = Get-AssignmentDirection -Assignment $assignment
+                            if ($direction -ne $RemoveType) {
+                                $updated += ConvertTo-AssignmentPayload -Assignment $assignment -RequireSafe
+                            }
+                        }
+                        if ($updated.Count -eq $direct.Count) { return "No matching $targetName" }
+                        Invoke-MgGraphRequest -Method POST -Uri $assignUri -Body (@{ assignments = $updated } | ConvertTo-Json -Depth 10) -ContentType 'application/json' -ErrorAction Stop | Out-Null
+                        return "Removed $targetName"
                     }
                     $types = switch ($RemoveType) {
                         'include' { @('#microsoft.graph.groupAssignmentTarget') }
