@@ -22,6 +22,7 @@ $sourcePaths = @(
     'Features\Remove-IntuneProfiles.ps1',
     'Features\Invoke-AutopilotGroupTagOperation.ps1',
     'Features\Invoke-IntuneDeviceAction.ps1',
+    'Features\Get-IntuneDeviceLookup.ps1',
     'Features\Search-IntuneAssignmentTargets.ps1',
     'Features\Search-IntuneSettings.ps1',
     'Features\Search-IntuneAuditEvents.ps1',
@@ -588,6 +589,73 @@ $sourceVisibility = @(foreach ($index in 0..3) {
 })
 Assert-IntuneTest (($sourceVisibility -join '|') -eq 'Collapsed,Collapsed,Collapsed|Visible,Collapsed,Collapsed|Collapsed,Visible,Collapsed|Collapsed,Collapsed,Visible') 'Device Actions shows only the input panel for the chosen source'
 $CmbDASource.SelectedIndex = 0
+& {
+    $ui.Window.FindName('NavDeviceLookup').IsChecked = $true
+    Assert-IntuneTest ($MainTabs.SelectedIndex -eq 7 -and $MainTabs.Items.Count -eq 8 -and $TxtPageTitle.Text -eq 'Device Lookup' -and
+        $ListDLDevices.View.Columns.Count -eq 14 -and
+        $ListDLDevices.View.Columns[0].DisplayMemberBinding.Path.Path -eq 'DeviceName' -and
+        $ListDLDevices.View.Columns[1].DisplayMemberBinding.Path.Path -eq 'SerialNumber' -and
+        $ListDLDevices.View.Columns[2].DisplayMemberBinding.Path.Path -eq 'Manufacturer' -and
+        $ListDLDevices.View.Columns[3].DisplayMemberBinding.Path.Path -eq 'Model' -and
+        $ListDLDevices.View.Columns[9].DisplayMemberBinding.Path.Path -eq 'EnrolledDate' -and
+        -not $BtnDLExport.IsEnabled) 'Device Lookup is a separate navigable page with the requested property table'
+    $startLookup = $guiAst.Find({
+        param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Start-DeviceLookup'
+    }, $true).Body.GetScriptBlock()
+    $lookupMocks = [System.Collections.Generic.Dictionary[string,scriptblock]]::new()
+    $lookupMocks.Add('New-IntuneToolboxFeatureWorker', {
+        param($RelativePath, $Parameters, $Scopes, $OutputAction)
+        $global:IntuneMockState.LookupParameters = $Parameters
+        $global:IntuneMockState.LookupFeature = $RelativePath
+        $global:IntuneMockState.LookupScopes = $Scopes
+        [PSCustomObject]@{ OutputAction = $OutputAction; PermissionError = '' }
+    })
+    $lookupMocks.Add('Invoke-InBackground', {
+        param($Worker, $Buttons, $BusyLabel, $LogBox, $LogScroll, $DarkMode, $OnComplete)
+        $global:IntuneMockState.LookupCompletion = $OnComplete
+        foreach ($status in @('Found', 'NotFound', 'Failed')) {
+            & $Worker.OutputAction ([PSCustomObject]@{
+                DeviceName = "PC-$status"; SerialNumber = "SERIAL-$status"; Manufacturer = 'Contoso'; Model = 'Model A'
+                OperatingSystem = 'Windows'; OSBuild = '10.0.26100.1234'
+                EncryptionState = 'Unknown'; Compliance = 'unknown'; EnrollmentProfile = 'Pilot,Profile'; EnrolledDate = '2026-03-04 12:00:00 +01:00'
+                LookupStatus = $status; InputName = "PC-$status"; Id = "id-$status"; Details = 'Details'; TenantId = 'lookup-tenant'
+            })
+        }
+    })
+    [void]$startLookup.InvokeWithContext($lookupMocks, $null, @(@{ DeviceName = 'PC-001' }))
+    Assert-IntuneTest ($script:DeviceLookupState.Busy -and -not $TxtDLName.IsEnabled -and -not $BtnDLLookup.IsEnabled -and
+        -not $BtnDLImportCsv.IsEnabled -and -not $BtnDLExport.IsEnabled -and -not $BtnDLClear.IsEnabled -and
+        $global:IntuneMockState.LookupFeature -eq 'Get-IntuneDeviceLookup.ps1' -and
+        $global:IntuneMockState.LookupScopes -contains 'DeviceManagementManagedDevices.Read.All' -and
+        $global:IntuneMockState.LookupParameters.DeviceName -eq 'PC-001') 'Device lookup uses the feature worker with read scope and disables conflicting controls'
+    & $global:IntuneMockState.LookupCompletion
+    Assert-IntuneTest (-not $script:DeviceLookupState.Busy -and $ListDLDevices.Items.Count -eq 3 -and $BtnDLExport.IsEnabled -and
+        $BtnDLLookup.IsEnabled -and $TxtDLCounters.Text -like '*1 found | 1 not found | 1 failed') 'Lookup completion publishes all outcomes and restores controls'
+    $exportPath = Join-Path ([IO.Path]::GetTempPath()) ('IntuneLookupExport-' + [guid]::NewGuid().ToString('N') + '.csv')
+    try {
+        $ListDLDevices.SelectedIndex = 0
+        Export-DeviceLookupCsv -Path $exportPath
+        $exported = @(Import-Csv -LiteralPath $exportPath)
+        Assert-IntuneTest ($exported.Count -eq 3 -and ($exported.LookupStatus -join ',') -eq 'Found,NotFound,Failed' -and
+            (@($exported[0].PSObject.Properties.Name)[0..4] -join ',') -eq 'DeviceName,SerialNumber,Manufacturer,Model,OperatingSystem' -and
+            $exported[0].SerialNumber -eq 'SERIAL-Found' -and $exported[0].Manufacturer -eq 'Contoso' -and
+            $exported[0].Model -eq 'Model A' -and $exported[0].OSBuild -eq '10.0.26100.1234' -and $exported[0].EnrollmentProfile -eq 'Pilot,Profile' -and
+            $exported[0].EnrolledDate -eq '2026-03-04 12:00:00 +01:00' -and
+            $exported[0].TenantId -eq 'lookup-tenant') 'Lookup CSV exports all rows and requested fields, not just selection'
+    } finally { if (Test-Path -LiteralPath $exportPath) { Remove-Item -LiteralPath $exportPath -Force } }
+    $global:IntuneMockState.LookupParameters = $null
+    [void]$startLookup.InvokeWithContext($lookupMocks, $null, @(@{ DeviceName = ' ' }))
+    Assert-IntuneTest ($null -eq $global:IntuneMockState.LookupParameters -and $ListDLDevices.Items.Count -eq 3) 'Blank GUI device name is logged without starting a worker or replacing results'
+    [void]$startLookup.InvokeWithContext($lookupMocks, $null, @(@{ CsvPath = 'C:\synthetic-devices.csv' }))
+    Assert-IntuneTest ($ListDLDevices.Items.Count -eq 0 -and $script:DeviceLookupState.Rows.Count -eq 0 -and
+        $global:IntuneMockState.LookupParameters.CsvPath -eq 'C:\synthetic-devices.csv' -and
+        $TxtDLCsvFile.Text -eq 'synthetic-devices.csv') 'CSV lookup passes the path to the feature and replaces previous results'
+    & $global:IntuneMockState.LookupCompletion
+    Clear-DeviceLookupReport
+    Assert-IntuneTest ($ListDLDevices.Items.Count -eq 0 -and -not $BtnDLExport.IsEnabled -and $DLEmptyState.Visibility -eq 'Visible') 'Clearing lookup removes exportable results and restores the empty state'
+    $ui.Window.FindName('NavProfileManagement').IsChecked = $true
+}
 $taskbarHandle = [Windows.Interop.WindowInteropHelper]::new($ui.Window).Handle
 Assert-IntuneTest ($ui.Window.Icon -and [ToolboxTaskbar.WindowProperties]::Read($taskbarHandle, 5) -eq 'BlomqvistDK.IntuneToolbox' -and [ToolboxTaskbar.WindowProperties]::Read($taskbarHandle, 4) -eq 'Intune Toolbox') 'Intune GUI has its own icon and window taskbar identity'
 $otherWindow = [Windows.Window]::new()
@@ -605,12 +673,14 @@ function New-IntuneAPTestRow {
     param([string]$Serial, [string]$Tag = 'Pilot', [string]$ManagedDeviceId = 'managed-1', [string]$UpdateStatus = '', [bool]$Eligible = $true)
     [PSCustomObject]@{
         RecordType = 'Device'; RequestedSerial = $Serial; SerialNumber = $Serial; DeviceName = "PC-$Serial"; GroupTag = $Tag
+        ProfileName = 'Assigned profile'; EnrollmentProfile = "Enrollment-$Serial"
         CsvTag = ''; CsvIssue = ''; LookupStatus = $(if ($Eligible) { 'Found' } else { 'Not found' }); Eligible = $Eligible
         AutopilotId = $(if ($Eligible) { "ap-$Serial" } else { '' }); ManagedDeviceId = $ManagedDeviceId
         UpdateStatus = $UpdateStatus; FreshStartStatus = ''; Details = ''
     }
 }
-Assert-IntuneTest ($ListDevices.View.Columns.Count -eq 11 -and $script:APActionButtons.Count -eq 11 -and
+Assert-IntuneTest ($ListDevices.View.Columns.Count -eq 12 -and $ListDevices.View.Columns[4].DisplayMemberBinding.Path.Path -eq 'ProfileName' -and
+    $ListDevices.View.Columns[5].DisplayMemberBinding.Path.Path -eq 'EnrollmentProfile' -and $script:APActionButtons.Count -eq 11 -and
     $BtnAPFreshStart -and $ChkAPSync -and $BtnAPImportCsv -and -not $BtnAPLookup.IsEnabled -and
     $AutopilotEmptyState.Visibility -eq 'Visible') 'Autopilot tab exposes the group tag tool controls with lookup disabled until input'
 $TxtAPSerials.Text = "abc1, ABC1;`r`nxyz2"
@@ -635,6 +705,8 @@ Assert-IntuneTest ($script:APRows.Count -eq 3 -and $script:APRows[0].GroupTag -e
 
 $TxtAPDeviceFilter.Text = 'production'
 Assert-IntuneTest ($ListDevices.Items.Count -eq 1 -and $ListDevices.Items[0].RequestedSerial -eq 'SER-2') 'Autopilot device filter matches tags case-insensitively'
+$TxtAPDeviceFilter.Text = 'enrollment-ser-2'
+Assert-IntuneTest ($ListDevices.Items.Count -eq 1 -and $ListDevices.Items[0].RequestedSerial -eq 'SER-2') 'Autopilot device filter matches enrollment profiles'
 $TxtAPDeviceFilter.Text = ''
 foreach ($item in @($ListDevices.Items)) { [void]$ListDevices.SelectedItems.Add($item) }
 $TxtNewTag.Text = 'Updated'
@@ -650,7 +722,8 @@ $apExportPath = Join-Path ([IO.Path]::GetTempPath()) ("IntuneToolboxAP-" + [guid
 try {
     Export-APDeviceRows -Path $apExportPath
     $apExported = @(Import-Csv -LiteralPath $apExportPath)
-    Assert-IntuneTest ($apExported.Count -eq 3 -and $apExported[1].GroupTag -eq 'Production') 'Autopilot export writes every loaded row'
+    Assert-IntuneTest ($apExported.Count -eq 3 -and $apExported[1].GroupTag -eq 'Production' -and
+        $apExported[1].EnrollmentProfile -eq 'Enrollment-SER-2' -and $apExported[1].ProfileName -eq 'Assigned profile') 'Autopilot export writes every loaded row and both profile fields'
 } finally { Remove-Item -LiteralPath $apExportPath -ErrorAction SilentlyContinue }
 $script:APRows.Clear()
 Update-APDeviceView
@@ -1273,7 +1346,14 @@ try {
     $graphMocks = [System.Collections.Generic.Dictionary[string,scriptblock]]::new()
     $graphMocks.Add('Import-Module', {})
     $graphMocks.Add('Disconnect-MgGraph', { $global:IntuneMockState.Disconnects++ })
+    $script:DeviceLookupState.Busy = $true
     [void]$signInOutHandler.Arguments[0].ScriptBlock.GetScriptBlock().InvokeWithContext($graphMocks, $null, @())
+    Assert-IntuneTest ($global:IntuneMockState.Disconnects -eq 0 -and $script:IsConnected) 'Sign-out is blocked during a device lookup'
+    $script:DeviceLookupState.Busy = $false
+    $script:DeviceLookupState.Rows = @([PSCustomObject]@{ DeviceName = 'old-tenant-device' })
+    [void]$ListDLDevices.Items.Add($script:DeviceLookupState.Rows[0])
+    [void]$signInOutHandler.Arguments[0].ScriptBlock.GetScriptBlock().InvokeWithContext($graphMocks, $null, @())
+    Assert-IntuneTest ($script:DeviceLookupState.Rows.Count -eq 0 -and $ListDLDevices.Items.Count -eq 0 -and -not $BtnDLExport.IsEnabled) 'Sign-out clears tenant-bound device lookup results'
     Assert-IntuneTest ($global:IntuneMockState.Disconnects -eq 1 -and -not $script:IsConnected -and
         -not $script:GraphState.Connected -and $script:GraphState.ExpectedTenant -eq '' -and
         $script:GraphUser -eq '' -and $script:GraphTenantId -eq '' -and $TxtTenantName.Text -eq '' -and
@@ -1419,19 +1499,37 @@ try {
     $state.Cancel = $null
     $state.ScanTimer.Stop()
 
+    $global:IntuneMockState.BackgroundDone = $false
+    $errorWorker = [scriptblock]::Create('Write-Error "Synthetic background error"')
+    Invoke-InBackground -Worker $errorWorker -Buttons @($BtnDLLookup) -BusyLabel 'Testing...' `
+        -LogBox $TxtDeviceLookupLog -LogScroll $DeviceLookupLogScroll `
+        -OnComplete { $global:IntuneMockState.BackgroundDone = $true }
+    Wait-IntuneBackground { $global:IntuneMockState.BackgroundDone }
+    Assert-IntuneTest ((Get-IntuneLogText $TxtDeviceLookupLog) -like '*Background task error: Synthetic background error*') 'Non-terminating worker errors are surfaced in Activity'
+
     # End-to-end: real runner + worker script + queues, with a fake Graph module supplying a signed-in context.
     $e2eRoot = Join-Path ([IO.Path]::GetTempPath()) ("IntuneToolboxE2E-" + [guid]::NewGuid().ToString('N'))
     $fakeModuleDir = Join-Path $e2eRoot 'Modules\Microsoft.Graph.Authentication'
     [void](New-Item -ItemType Directory -Path $fakeModuleDir -Force)
     Set-Content -LiteralPath (Join-Path $fakeModuleDir 'Microsoft.Graph.Authentication.psm1') -Value @'
 function Get-MgContext {
-    [PSCustomObject]@{ TenantId = 'e2e-tenant'; Account = 'e2e@contoso.test'; Scopes = @('DeviceManagementConfiguration.ReadWrite.All', 'DeviceManagementApps.Read.All') }
+    [PSCustomObject]@{ TenantId = 'e2e-tenant'; Account = 'e2e@contoso.test'; Scopes = @('DeviceManagementConfiguration.ReadWrite.All', 'DeviceManagementApps.Read.All', 'DeviceManagementManagedDevices.Read.All') }
 }
 function Connect-MgGraph { throw 'Connect-MgGraph must not be called from a GUI worker.' }
 function Invoke-MgGraphRequest {
     [CmdletBinding()]
     param($Uri, $Method, $OutputType)
     if ($Uri -like '*skiptoken*') { return @{ value = @(); '@odata.nextLink' = $null } }
+    if ($Uri -like '*deviceManagement/managedDevices*') {
+        if ([uri]::UnescapeDataString([string]$Uri) -like '*FAIL-PC*') { throw 'Synthetic 403 Forbidden' }
+        if ($Uri -match '/managedDevices/e2e-device\?') {
+            return @{ id = 'e2e-device'; enrollmentProfileName = 'E2E profile' }
+        }
+        return @{ value = @(@{ id = 'e2e-device'; deviceName = 'E2E-PC'; serialNumber = 'E2E-SERIAL'
+            manufacturer = 'E2E Manufacturer'; model = 'E2E Model'; operatingSystem = 'Windows';
+            osVersion = '10.0.26100.1234'; isEncrypted = $true; complianceState = 'compliant'
+            enrolledDateTime = '2026-03-04T11:00:00Z' }) }
+    }
     return @{ value = @(@{
         id = 'e2e-audit'; activityDateTime = [DateTimeOffset]::Now.ToString('o'); activity = 'Update policy'
         actor = @{ userPrincipalName = 'e2e@contoso.test' }; resources = @(@{ displayName = 'E2E policy' })
@@ -1471,6 +1569,19 @@ foreach ($index in 1..3) { [PSCustomObject]@{ Name = "$Name-$index"; SkipGraphCo
         Assert-IntuneTest ($e2eState.Connected -and $e2eState.Account -eq 'e2e@contoso.test') 'Read scope is satisfied by the matching ReadWrite consent'
         $e2eItems.Clear()
         $global:IntuneMockState.BackgroundDone = $false
+        $e2eWorker.FeaturePath = Join-Path $toolboxRoot 'Features\Get-IntuneDeviceLookup.ps1'
+        $e2eWorker.Parameters = @{ DeviceName = 'e2e-pc' }
+        $e2eWorker.Scopes = @('DeviceManagementManagedDevices.Read.All')
+        Invoke-InBackground -Worker $e2eWorker -Buttons @($BtnDLLookup) -BusyLabel 'Testing...' -LogBox $TxtDeviceLookupLog `
+            -LogScroll $DeviceLookupLogScroll -OnComplete { $global:IntuneMockState.BackgroundDone = $true }
+        Wait-IntuneBackground { $global:IntuneMockState.BackgroundDone }
+        Assert-IntuneTest ($e2eItems.Count -eq 1 -and $e2eItems[0].LookupStatus -eq 'Found' -and
+            $e2eItems[0].SerialNumber -eq 'E2E-SERIAL' -and $e2eItems[0].Manufacturer -eq 'E2E Manufacturer' -and
+            $e2eItems[0].Model -eq 'E2E Model' -and $e2eItems[0].OSBuild -eq '10.0.26100.1234' -and $e2eItems[0].EnrollmentProfile -eq 'E2E profile' -and
+            $e2eItems[0].EnrolledDate -eq ([DateTimeOffset]::Parse('2026-03-04T11:00:00Z').ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture)) -and
+            (Get-IntuneLogText $TxtDeviceLookupLog) -like '*Found 1 record*') 'Real device lookup feature and runner deliver properties and activity through background queues'
+        $e2eItems.Clear()
+        $global:IntuneMockState.BackgroundDone = $false
         $e2eWorker.FeaturePath = Join-Path $toolboxRoot 'Features\Search-IntuneAuditEvents.ps1'
         $e2eWorker.Parameters = @{ Target = 'E2E'; AsReport = $true }
         $e2eWorker.Scopes = @('DeviceManagementApps.Read.All')
@@ -1480,6 +1591,57 @@ foreach ($index in 1..3) { [PSCustomObject]@{ Name = "$Name-$index"; SkipGraphCo
         Assert-IntuneTest ($global:IntuneMockState.BackgroundDone -and $e2eItems.Count -eq 1 -and
             $e2eItems[0].Completed -and $e2eItems[0].Rows.Count -eq 1 -and $e2eItems[0].PageCount -eq 2 -and
             $e2eItems[0].Rows[0].Id -eq 'e2e-audit' -and (Get-IntuneLogText $TxtAuditLog) -like '*Search complete: 1 matching*') 'Real audit feature runs through signed-in background runner, pages, logs, and complete-report queue'
+
+        $launchFixture = Join-Path $e2eRoot 'Test-DeviceLookupLaunch.ps1'
+        Set-Content -LiteralPath $launchFixture -Value @'
+param([string]$ToolboxRoot)
+$ErrorActionPreference = 'Stop'
+Import-Module Microsoft.Graph.Authentication -Force
+Add-Type -AssemblyName PresentationFramework
+Add-Type -AssemblyName PresentationCore
+Add-Type -AssemblyName WindowsBase
+$test = @{ Stage = 0; Success = $false; Rows = -1; Log = ''; Status = ''; Details = ''; ExportEnabled = $false; Tick = 0 }
+$timer = [System.Windows.Threading.DispatcherTimer]::new()
+$timer.Interval = [timespan]::FromMilliseconds(200)
+$timer.Add_Tick({
+    $test.Tick++
+    $window = @([Windows.PresentationSource]::CurrentSources | ForEach-Object { $_.RootVisual } |
+        Where-Object { $_ -is [Windows.Window] -and $_.Title -eq 'Intune Toolbox' }) | Select-Object -First 1
+    if (-not $window) { return }
+    $button = $window.FindName('BtnDLLookup')
+    if ($test.Stage -eq 0) {
+        $test.Stage = 1
+        $window.FindName('TxtDLName').Text = 'E2E-PC'
+        $button.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+    } elseif ($test.Stage -eq 1 -and $button.Content -ne 'Looking up...') {
+        $list = $window.FindName('ListDLDevices')
+        $test.Success = $list.Items.Count -eq 1 -and $list.Items[0].LookupStatus -eq 'Found' -and
+            $list.Items[0].OSBuild -eq '10.0.26100.1234' -and $window.FindName('BtnDLExport').IsEnabled
+        $test.Stage = 2
+        $window.FindName('TxtDLName').Text = 'FAIL-PC'
+        $button.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Primitives.ButtonBase]::ClickEvent))
+    } elseif (($test.Stage -eq 2 -and $button.Content -ne 'Looking up...') -or $test.Tick -gt 75) {
+        $list = $window.FindName('ListDLDevices')
+        $test.Rows = $list.Items.Count
+        if ($test.Rows -gt 0) { $test.Status = $list.Items[0].LookupStatus; $test.Details = $list.Items[0].Details }
+        $test.ExportEnabled = $window.FindName('BtnDLExport').IsEnabled
+        $log = $window.FindName('TxtDeviceLookupLog')
+        $test.Log = [System.Windows.Documents.TextRange]::new($log.Document.ContentStart, $log.Document.ContentEnd).Text
+        $timer.Stop()
+        $window.Close()
+    }
+}.GetNewClosure())
+$timer.Start()
+& (Join-Path $ToolboxRoot 'Invoke-IntuneToolbox-GUI.ps1')
+if (-not $test.Success -or $test.Rows -ne 1 -or $test.Status -ne 'Failed' -or
+    $test.Details -notlike '*Synthetic 403*' -or -not $test.ExportEnabled -or
+    $test.Log -notlike '*Found 1 record*' -or $test.Log -notlike '*Synthetic 403*' -or $test.Log -like '*No lookup results*') {
+    throw "Separate-scope GUI lookup failed: success=$($test.Success); rows=$($test.Rows); status=$($test.Status); export=$($test.ExportEnabled); activity=$($test.Log)"
+}
+'@
+        $hostExecutable = (Get-Process -Id $PID).Path
+        $launchOutput = @(& $hostExecutable -NoProfile -STA -File $launchFixture -ToolboxRoot $toolboxRoot 2>&1)
+        Assert-IntuneTest ($LASTEXITCODE -eq 0) "Separate-scope GUI launch publishes successful and failed lookups with activity: $($launchOutput -join ' ')"
     } finally {
         $env:PSModulePath = $savedModulePath
         Remove-Item -LiteralPath $e2eRoot -Recurse -Force -ErrorAction SilentlyContinue
@@ -1621,6 +1783,268 @@ try {
 } finally {
     Set-Item -Path Function:\global:Invoke-MgGraphRequest -Value $originalGraphRequest
     Remove-Variable DeviceActionMock -Scope Global
+}
+
+& {
+    $feature = Join-Path $toolboxRoot 'Features\Invoke-AutopilotGroupTagOperation.ps1'
+    $mock = @{ Calls = [System.Collections.Generic.List[object]]::new(); Logs = [System.Collections.Generic.List[string]]::new()
+        Autopilot = @{}; Managed = @(); EmptyInventory = $false; FailInventory = $false }
+    foreach ($number in 1..14) {
+        if ($number -eq 5) { continue }
+        $serial = "S$number"
+        $id = if ($number -in @(1, 6, 7, 8, 9, 13)) { "m$number" } elseif ($number -eq 12) { 'stale-id' } else { '' }
+        $mock.Autopilot[$serial] = @{ id = "ap-$serial"; serialNumber = $serial; managedDeviceId = $id
+            groupTag = 'Pilot'; deploymentProfileAssignmentStatus = 'assignedInSync' }
+    }
+    $mock.Managed = @(
+        @{ id = 'm1'; serialNumber = 'S1'; deviceName = 'PC-1' },
+        @{ id = 'm1b'; serialNumber = 'S1'; deviceName = 'PC-1-duplicate' },
+        @{ id = 'm2'; serialNumber = 'S2'; deviceName = 'PC-2' },
+        @{ id = 'm4a'; serialNumber = 'S4'; deviceName = 'PC-4A' },
+        @{ id = 'm4b'; serialNumber = 'S4'; deviceName = 'PC-4B' },
+        @{ id = 'm5'; serialNumber = 'S5'; deviceName = 'PC-5' },
+        @{ id = 'm6'; serialNumber = 'S6'; deviceName = 'PC-6' },
+        @{ id = 'm7'; serialNumber = 'S7'; deviceName = 'PC-7' },
+        @{ id = 'm8'; serialNumber = 'S8'; deviceName = 'PC-8' },
+        @{ id = 'm9'; serialNumber = 'S9'; deviceName = 'PC-9' },
+        @{ id = 'm12'; serialNumber = 'S12'; deviceName = 'PC-12' }
+    )
+    function Invoke-MgGraphRequest {
+        [CmdletBinding()]
+        param($Method, $Uri)
+        $mock.Calls.Add([PSCustomObject]@{ Method = $Method; Uri = $Uri })
+        $decoded = [uri]::UnescapeDataString([string]$Uri)
+        if ($decoded -like '*skiptoken=failed-managed*') { throw '403 Forbidden on later managed-device page' }
+        if ($decoded -match '/beta/deviceManagement/windowsAutopilotDeviceIdentities\?\$filter=contains\(serialNumber,''(.*)''\)') {
+            $serial = $Matches[1]
+            if ($serial -eq 'S14') {
+                return @{ value = @($mock.Autopilot[$serial], @{ id = 'ap-S14-duplicate'; serialNumber = 'S14'; groupTag = 'Other' }) }
+            }
+            return @{ value = @($mock.Autopilot[$serial] | Where-Object { $_ }) }
+        }
+        if ($decoded -match '/beta/deviceManagement/windowsAutopilotDeviceIdentities/[^?]+\?\$expand=deploymentProfile') {
+            return @{ deploymentProfile = @{ id = 'assigned-1'; displayName = 'Current assignment' } }
+        }
+        if ($decoded -match '/beta/deviceManagement/windowsAutopilotDeviceIdentities$') {
+            return @{ value = @($mock.Autopilot.Values) }
+        }
+        if ($decoded -match '/beta/deviceManagement/windowsAutopilotDeploymentProfiles/assigned-1/assignedDevices') {
+            return @{ value = @($mock.Autopilot.Values | ForEach-Object { @{ id = $_.id } }) }
+        }
+        if ($decoded -match '/beta/deviceManagement/windowsAutopilotDeploymentProfiles$') {
+            return @{ value = @(@{ id = 'assigned-1'; displayName = 'Current assignment' }) }
+        }
+        if ($decoded -match '/beta/deviceManagement/managedDevices/([^?]+)\?') {
+            $id = $Matches[1]
+            switch ($id) {
+                'm6' { throw '403 Forbidden reading enrollment profile' }
+                'm7' { return @{ id = $id; enrollmentProfileName = '' } }
+                'm8' { return @{ id = $id } }
+                'm9' { return @{ id = 'wrong-id'; enrollmentProfileName = 'Wrong profile' } }
+                default { return @{ id = $id; enrollmentProfileName = "Enrollment-$id" } }
+            }
+        }
+        if ($decoded -match '/v1.0/deviceManagement/managedDevices/([^?]+)\?') {
+            $id = $Matches[1]
+            if ($id -eq 'm13') { return @{ id = 'unexpected-id'; serialNumber = 'S13' } }
+            $device = @($mock.Managed | Where-Object { $_.id -eq $id })
+            if (-not $device.Count) { throw '404 Not Found' }
+            return $device[0]
+        }
+        if ($decoded -match '/v1.0/deviceManagement/managedDevices\?\$filter=serialNumber eq ''(.*)''&') {
+            $serial = $Matches[1]
+            if ($serial -eq 'S10') { return @{} }
+            if ($serial -eq 'S11') { return @{ value = @(); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$skiptoken=failed-managed' } }
+            return @{ value = @($mock.Managed | Where-Object { $_.serialNumber -eq $serial }) }
+        }
+        if ($decoded -match '/v1.0/deviceManagement/managedDevices\?\$select=') {
+            if ($mock.EmptyInventory) { return @{ value = @() } }
+            if ($mock.FailInventory) { return @{ value = @(); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$skiptoken=failed-managed' } }
+            return @{ value = @($mock.Managed) }
+        }
+        throw "Unexpected Graph request: $Method $decoded"
+    }
+    $log = { param($Message, $Level) $mock.Logs.Add("$Level $Message") }
+    $serials = @('S1','S2','S3','S4','S5','S6','S7','S8','S9','S10','S11','S12','S13','S14')
+    $rows = @(& $feature -Action Lookup -SerialNumber $serials -BulkLookupThreshold 50 -SkipGraphConnect -PassThru -LogAction $log)
+    $bySerial = @{}
+    foreach ($row in $rows) { $bySerial[$row.RequestedSerial] = $row }
+    Assert-IntuneTest ($bySerial.S1.EnrollmentProfile -eq 'Enrollment-m1' -and $bySerial.S1.ProfileName -eq 'Current assignment' -and
+        $bySerial.S1.ManagedDeviceId -eq 'm1' -and $bySerial.S2.EnrollmentProfile -eq 'Enrollment-m2' -and
+        $bySerial.S5.LookupStatus -eq 'Intune only' -and $bySerial.S5.EnrollmentProfile -eq 'Enrollment-m5') 'Group Tags resolves enrollment profiles from linked, serial-matched and Intune-only devices independently of assigned profile'
+    Assert-IntuneTest ($bySerial.S3.EnrollmentProfile -eq 'Not enrolled' -and
+        $bySerial.S4.EnrollmentProfile -eq 'Unknown' -and $bySerial.S4.Details -like '*multiple Intune devices*') 'Group Tags distinguishes Autopilot-only devices from ambiguous Intune matches'
+    Assert-IntuneTest ($bySerial.S6.EnrollmentProfile -eq 'Unknown' -and $bySerial.S6.LookupStatus -eq 'Found' -and $bySerial.S6.Details -like '*403*' -and
+        $bySerial.S7.EnrollmentProfile -eq 'Not assigned' -and $bySerial.S8.EnrollmentProfile -eq 'Unknown' -and
+        $bySerial.S8.Details -like '*not returned*' -and $bySerial.S9.EnrollmentProfile -eq 'Unknown' -and
+        $bySerial.S9.Details -like '*did not identify*' -and @($mock.Logs | Where-Object { $_ -like 'WARN*enrollment profile*' }).Count -ge 4) 'Group Tags reports profile read errors, missing values and mismatched IDs without losing device rows'
+    Assert-IntuneTest ($bySerial.S10.EnrollmentProfile -eq 'Unknown' -and $bySerial.S10.Details -like '*incomplete*' -and
+        $bySerial.S11.EnrollmentProfile -eq 'Unknown' -and $bySerial.S11.Details -like '*403*' -and
+        $bySerial.S13.EnrollmentProfile -eq 'Unknown' -and $bySerial.S13.Details -like '*did not identify*') 'Incomplete, failed and mismatched managed-device searches never imply not enrolled'
+    Assert-IntuneTest ($bySerial.S12.EnrollmentProfile -eq 'Enrollment-m12' -and $bySerial.S12.ManagedDeviceId -eq 'm12' -and
+        $bySerial.S14.LookupStatus -eq 'Ambiguous' -and $bySerial.S14.EnrollmentProfile -eq 'Unknown' -and
+        $bySerial.S14.Details -like '*multiple Autopilot records*' -and
+        @($mock.Logs | Where-Object { $_ -like 'WARN*multiple Autopilot records*' }).Count -eq 1) 'Stale linked IDs fall back to serial matching, while duplicate Autopilot records remain ambiguous'
+    Assert-IntuneTest (@($mock.Calls | Where-Object Method -ne 'GET').Count -eq 0) 'Group Tags enrollment profile lookup makes only read requests'
+    $mock.Calls.Clear()
+    $bulk = @(& $feature -Action Lookup -SerialNumber @('S1','S2','S3','S4','S5','S6','S7','S8','S9') -BulkLookupThreshold 0 -SkipGraphConnect -PassThru -LogAction $log)
+    Assert-IntuneTest ($bulk.Count -eq 9 -and @($bulk | Where-Object { $_.EnrollmentProfile -ne $bySerial[$_.RequestedSerial].EnrollmentProfile }).Count -eq 0 -and
+        @($mock.Calls | Where-Object { $_.Uri -like '*/v1.0/deviceManagement/managedDevices?*filter*' }).Count -eq 0) 'Bulk Group Tags lookup uses the inventory and returns the same enrollment profile outcomes'
+    $mock.FailInventory = $true
+    $fallbackBulk = @(& $feature -Action Lookup -SerialNumber S2 -BulkLookupThreshold 0 -SkipGraphConnect -PassThru -LogAction $log)
+    Assert-IntuneTest ($fallbackBulk[0].EnrollmentProfile -eq 'Enrollment-m2' -and
+        @($mock.Logs | Where-Object { $_ -like 'WARN*inventory failed*Falling back*' }).Count -gt 0) 'A failed managed-device inventory falls back to complete per-device searches'
+    $mock.FailInventory = $false
+    $mock.EmptyInventory = $true
+    $mock.Calls.Clear()
+    $emptyBulk = @(& $feature -Action Lookup -SerialNumber S3 -BulkLookupThreshold 0 -SkipGraphConnect -PassThru -LogAction $log)
+    Assert-IntuneTest ($emptyBulk[0].EnrollmentProfile -eq 'Not enrolled' -and
+        @($mock.Calls | Where-Object { $_.Uri -like '*/v1.0/deviceManagement/managedDevices?*filter*' }).Count -eq 0) 'An empty successful bulk inventory remains a valid complete search'
+    $tagResult = @(& $feature -Action ApplyTag -Device $bySerial.S6 -NewTag 'Updated' -WhatIf -SkipGraphConnect -PassThru -LogAction $log)
+    $freshResult = @(& $feature -Action FreshStart -Device $bySerial.S6 -WhatIf -SkipGraphConnect -PassThru -LogAction $log)
+    Assert-IntuneTest ($tagResult[0].EnrollmentProfile -eq 'Unknown' -and $tagResult[0].Details -like '*403*' -and
+        $freshResult[0].EnrollmentProfile -eq 'Unknown' -and $freshResult[0].Details -like '*403*') 'Group Tags and Fresh Start result rows preserve the profile and its diagnostic'
+}
+
+& {
+    $lookupPath = Join-Path $toolboxRoot 'Features\Get-IntuneDeviceLookup.ps1'
+    $lookupMock = @{ Scopes = @('DeviceManagementManagedDevices.ReadWrite.All'); Tenant = 'lookup-tenant'
+        Requests = [System.Collections.Generic.List[object]]::new(); Logs = [System.Collections.Generic.List[string]]::new() }
+    function Get-MgContext { [PSCustomObject]@{ TenantId = $lookupMock.Tenant; Scopes = $lookupMock.Scopes } }
+    function Invoke-MgGraphRequest {
+        [CmdletBinding()]
+        param($Method, $Uri)
+        $lookupMock.Requests.Add([PSCustomObject]@{ Method = $Method; Uri = $Uri })
+        $decoded = [uri]::UnescapeDataString($Uri)
+        if ($decoded -match '/managedDevices/([^?]+)\?') {
+            switch ($Matches[1]) {
+                'lookup-2' { return @{ id = 'lookup-2'; enrollmentProfileName = 'Detail profile' } }
+                'empty-profile' { return @{ id = 'empty-profile'; enrollmentProfileName = '' } }
+                'failed-profile' { throw '403 Forbidden reading device detail' }
+                'wrong-id' { return @{ id = 'another-device'; enrollmentProfileName = 'Wrong profile' } }
+                'literal' { return @{ id = 'literal' } }
+                default { throw "Unexpected detail request: $decoded" }
+            }
+        }
+        if ($decoded -like '*skiptoken=failed*') { throw '403 Forbidden reading second page' }
+        if ($decoded -like '*skiptoken=duplicate*') {
+            return @{ value = @(@{ id = 'lookup-2'; deviceName = 'pc-001'; serialNumber = 'SERIAL-2'
+                manufacturer = 'Fabrikam'; model = 'Model B'; operatingSystem = 'Windows'
+                osVersion = '10.0.26100.2000'; isEncrypted = $false; complianceState = 'noncompliant'; enrollmentProfileName = ''
+                enrolledDateTime = [DateTimeOffset]::Parse('2026-03-04T11:00:00Z') }) }
+        }
+        if ($decoded -notmatch "filter=deviceName eq '(.*)'&\`$select=") { throw "Unexpected lookup request: $decoded" }
+        $name = $Matches[1].Replace("''", "'")
+        if ($name -eq 'missing') { return @{ value = @() } }
+        if ($name -eq 'malformed') { return @{} }
+        if ($name -eq 'failed') {
+            return @{ value = @(@{ id = 'partial'; deviceName = $name }); '@odata.nextLink' = 'https://graph.microsoft.com/beta/deviceManagement/managedDevices?$skiptoken=failed' }
+        }
+        if ($name -eq 'PC-001') {
+            return @{ value = @(@{ id = 'lookup-1'; deviceName = 'PC-001'; serialNumber = 'SERIAL-1'
+                manufacturer = 'Contoso'; model = 'Model A'; operatingSystem = 'Windows'
+                osVersion = '10.0.26100.1234'; isEncrypted = $true; complianceState = 'compliant'; enrollmentProfileName = 'Pilot'
+                enrolledDateTime = '2026-03-04T11:00:00Z' },
+                @{ id = 'unrelated'; deviceName = 'PC-001-extra' })
+                '@odata.nextLink' = 'https://graph.microsoft.com/beta/deviceManagement/managedDevices?$skiptoken=duplicate' }
+        }
+        if ($name -in @('empty-profile', 'failed-profile', 'wrong-id')) {
+            $serial = switch ($name) { 'empty-profile' { '' } 'failed-profile' { '   ' } 'wrong-id' { $null } }
+            return @{ value = @(@{ id = $name; deviceName = $name; serialNumber = $serial; manufacturer = $serial; model = $serial
+                operatingSystem = 'Windows'; enrolledDateTime = 'invalid date' }) }
+        }
+        return @{ value = @(@{ id = 'literal'; deviceName = $name; isEncrypted = 'false'; enrollmentProfileName = $null }) }
+    }
+    $log = { param($Message, $Level) $lookupMock.Logs.Add("$Level $Message") }
+    $rows = @(& $lookupPath -DeviceName ' pc-001 ' -SkipGraphConnect -PassThru -LogAction $log)
+    Assert-IntuneTest ($rows.Count -eq 2 -and ($rows.Id -join ',') -eq 'lookup-1,lookup-2' -and
+        @($rows | Where-Object LookupStatus -ne 'Found').Count -eq 0 -and $rows[0].Details -like '*2 records*') 'Device lookup preserves duplicate-name records across pages and excludes partial matches'
+    Assert-IntuneTest ($rows[0].SerialNumber -eq 'SERIAL-1' -and $rows[1].SerialNumber -eq 'SERIAL-2' -and
+        (@($rows[0].PSObject.Properties.Name)[1..5] -join ',') -eq 'DeviceName,SerialNumber,Manufacturer,Model,OperatingSystem' -and
+        $lookupMock.Requests[0].Uri -match '\$select=[^&]*\bserialNumber\b') 'Device lookup requests and maps each managed device serial immediately after the device name'
+    Assert-IntuneTest ($rows[0].Manufacturer -eq 'Contoso' -and $rows[0].Model -eq 'Model A' -and
+        $rows[1].Manufacturer -eq 'Fabrikam' -and $rows[1].Model -eq 'Model B' -and
+        $lookupMock.Requests[0].Uri -match '\$select=[^&]*\bmanufacturer\b' -and
+        $lookupMock.Requests[0].Uri -match '\$select=[^&]*\bmodel\b') 'Device lookup requests manufacturer and model for each matching device'
+    Assert-IntuneTest ($rows[0].OSBuild -eq '10.0.26100.1234' -and $rows[0].EncryptionState -eq 'Encrypted' -and
+        $rows[1].EncryptionState -eq 'Not encrypted' -and $rows[1].EnrollmentProfile -eq 'Detail profile' -and
+        $rows[0].Compliance -eq 'compliant' -and $rows[0].EnrollmentProfile -eq 'Pilot') 'Device lookup maps OS version, encryption Boolean, compliance and enrollment profile'
+    $expectedDate = [DateTimeOffset]::Parse('2026-03-04T11:00:00Z').ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture)
+    Assert-IntuneTest ($rows[0].EnrolledDate -eq $expectedDate -and $rows[1].EnrolledDate -eq $expectedDate -and
+        @($lookupMock.Requests | Where-Object { $_.Uri -like '*/managedDevices/lookup-1?*' }).Count -eq 0 -and
+        @($lookupMock.Requests | Where-Object { $_.Uri -like '*/managedDevices/lookup-2?*' }).Count -eq 1 -and
+        $lookupMock.Requests[0].Uri -like '*enrolledDateTime*') 'Enrollment date is local with offset and missing profile is read per matching device'
+    $emptyProfile = @(& $lookupPath -DeviceName empty-profile -SkipGraphConnect -PassThru -LogAction $log)
+    $failedProfile = @(& $lookupPath -DeviceName failed-profile -SkipGraphConnect -PassThru -LogAction $log)
+    $wrongId = @(& $lookupPath -DeviceName wrong-id -SkipGraphConnect -PassThru -LogAction $log)
+    Assert-IntuneTest ($emptyProfile[0].SerialNumber -eq 'Unknown' -and $failedProfile[0].SerialNumber -eq 'Unknown' -and
+        $wrongId[0].SerialNumber -eq 'Unknown') 'Empty, whitespace and null device serial numbers are Unknown'
+    Assert-IntuneTest (@($emptyProfile[0], $failedProfile[0], $wrongId[0] | Where-Object {
+        $_.Manufacturer -ne 'Unknown' -or $_.Model -ne 'Unknown'
+    }).Count -eq 0) 'Empty, whitespace and null manufacturer and model values are Unknown'
+    Assert-IntuneTest ($emptyProfile[0].EnrollmentProfile -eq 'Not assigned' -and $emptyProfile[0].EnrolledDate -eq 'Unknown' -and
+        $emptyProfile[0].Details -like '*invalid enrollment date*') 'Explicit empty detail profile and invalid enrollment date remain distinct'
+    Assert-IntuneTest ($failedProfile[0].LookupStatus -eq 'Found' -and $failedProfile[0].OperatingSystem -eq 'Windows' -and
+        $failedProfile[0].EnrollmentProfile -eq 'Unknown' -and $failedProfile[0].Details -like '*403*' -and
+        $wrongId[0].EnrollmentProfile -eq 'Unknown' -and $wrongId[0].Details -like '*did not identify*' -and
+        @($lookupMock.Logs | Where-Object { $_ -like 'WARN*Enrollment profile lookup failed*' }).Count -eq 2) 'Failed or mismatched detail reads retain device rows and report unknown profiles'
+    foreach ($name in @("O'Brien & PC+%#?", 'PC-*', '22222222-2222-2222-2222-222222222222')) {
+        $literal = @(& $lookupPath -DeviceName $name -SkipGraphConnect -PassThru -LogAction $log)
+        Assert-IntuneTest ($literal.Count -eq 1 -and $literal[0].DeviceName -ceq $name -and $literal[0].LookupStatus -eq 'Found') 'Device lookup treats punctuation, wildcards and GUID-shaped names as literal names'
+    }
+    Assert-IntuneTest ($literal[0].EncryptionState -eq 'Unknown' -and $literal[0].EnrollmentProfile -eq 'Unknown' -and
+        $literal[0].OSBuild -eq 'Unknown' -and $literal[0].OperatingSystem -eq 'Unknown' -and $literal[0].Compliance -eq 'Unknown' -and
+        $literal[0].SerialNumber -eq 'Unknown' -and $literal[0].Manufacturer -eq 'Unknown' -and $literal[0].Model -eq 'Unknown' -and
+        $literal[0].EnrolledDate -eq 'Unknown' -and
+        $literal[0].Details -like '*not returned*') 'Missing or non-Boolean properties do not imply encryption, assignment or compliance'
+    $missing = @(& $lookupPath -DeviceName missing -SkipGraphConnect -PassThru -LogAction $log)
+    $failed = @(& $lookupPath -DeviceName failed -SkipGraphConnect -PassThru -LogAction $log)
+    $malformed = @(& $lookupPath -DeviceName malformed -SkipGraphConnect -PassThru -LogAction $log)
+    Assert-IntuneTest ($missing.Count -eq 1 -and $missing[0].LookupStatus -eq 'NotFound' -and $missing[0].InputName -eq 'missing' -and
+        $missing[0].SerialNumber -eq 'Unknown' -and $failed[0].SerialNumber -eq 'Unknown' -and
+        $missing[0].Manufacturer -eq 'Unknown' -and $missing[0].Model -eq 'Unknown' -and
+        $failed[0].Manufacturer -eq 'Unknown' -and $failed[0].Model -eq 'Unknown') 'Not-found and failed lookups have unknown hardware details'
+    Assert-IntuneTest ($failed.Count -eq 1 -and $failed[0].LookupStatus -eq 'Failed' -and -not $failed[0].Id -and
+        $failed[0].Details -like '*403*' -and $malformed[0].LookupStatus -eq 'Failed' -and
+        @($lookupMock.Logs | Where-Object { $_ -like 'ERR*' }).Count -eq 2) 'Late-page and malformed responses produce logged Failed rows without partial successes'
+    Assert-IntuneTest (@($lookupMock.Requests | Where-Object { $_.Method -ne 'GET' -or $_.Uri -notlike 'https://graph.microsoft.com/beta/deviceManagement/managedDevices*' }).Count -eq 0) 'Device lookup uses only read-only managed-device requests'
+    $formatted = (& $lookupPath -DeviceName PC-001 -SkipGraphConnect -LogAction $log | Out-String -Width 400)
+    Assert-IntuneTest ($formatted -match '(?s)DeviceName\s+SerialNumber\s+Manufacturer\s+Model\s+OperatingSystem' -and
+        $formatted -like '*SERIAL-1*' -and $formatted -like '*SERIAL-2*' -and
+        $formatted -like '*Contoso*' -and $formatted -like '*Model B*') 'Standalone formatted lookup displays hardware details after device names'
+    $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('IntuneLookupTests-' + [guid]::NewGuid().ToString('N'))
+    [void](New-Item -ItemType Directory -Path $fixtureRoot)
+    try {
+        foreach ($delimiter in @(',', ';')) {
+            $csvPath = Join-Path $fixtureRoot 'devices.csv'
+            Set-Content -LiteralPath $csvPath -Encoding UTF8 -Value @(
+                "DeviceName${delimiter}Note", "`" PC-001 `"${delimiter}one", "pc-001${delimiter}duplicate",
+                "${delimiter}blank", "missing${delimiter}none", "failed${delimiter}error", "literal${delimiter}ok")
+            $lookupMock.Requests.Clear()
+            $csvRows = @(& $lookupPath -CsvPath $csvPath -SkipGraphConnect -PassThru -LogAction $log)
+            Assert-IntuneTest ($csvRows.Count -eq 5 -and ($csvRows.LookupStatus -join ',') -eq 'Found,Found,NotFound,Failed,Found' -and
+                $lookupMock.Requests.Count -eq 8) "DeviceName CSV $delimiter preserves input order, skips blanks/duplicates and continues after failure"
+        }
+        foreach ($contents in @('WrongHeader', 'DeviceName', "DeviceName`n`" `"", '')) {
+            Set-Content -LiteralPath $csvPath -Encoding UTF8 -Value $contents
+            $lookupMock.Requests.Clear()
+            $errorText = ''
+            try { & $lookupPath -CsvPath $csvPath -SkipGraphConnect -PassThru -LogAction $log | Out-Null }
+            catch { $errorText = $_.Exception.Message }
+            Assert-IntuneTest ($errorText -and $lookupMock.Requests.Count -eq 0) 'Invalid or empty DeviceName CSV is rejected before Graph requests'
+        }
+        $errorText = ''
+        try { & $lookupPath -DeviceName ' ' -SkipGraphConnect -PassThru | Out-Null } catch { $errorText = $_.Exception.Message }
+        Assert-IntuneTest ($errorText -like '*device name*') 'Blank single device name is rejected explicitly'
+        $lookupMock.Scopes = @()
+        $errorText = ''
+        try { & $lookupPath -DeviceName PC-001 -SkipGraphConnect -PassThru | Out-Null } catch { $errorText = $_.Exception.Message }
+        Assert-IntuneTest ($errorText -like '*permission*') 'Device lookup requires read consent in an existing session'
+        $lookupMock.Scopes = @('DeviceManagementManagedDevices.Read.All')
+        $errorText = ''
+        try { & $lookupPath -DeviceName PC-001 -TenantId another-tenant -SkipGraphConnect -PassThru | Out-Null } catch { $errorText = $_.Exception.Message }
+        Assert-IntuneTest ($errorText -like '*different tenant*') 'Standalone device lookup rejects tenant mismatch'
+    } finally { Remove-Item -LiteralPath $fixtureRoot -Recurse -Force }
 }
 
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('Intune Toolbox Tests ' + [guid]::NewGuid().ToString('N'))

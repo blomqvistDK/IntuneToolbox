@@ -1,6 +1,6 @@
 ﻿<#PSScriptInfo
 
-.VERSION 2.1
+.VERSION 2.3
 .AUTHOR Mikael Blomqvist
 .EXTERNALMODULEDEPENDENCIES Microsoft.Graph.Authentication
 .RELEASENOTES
@@ -26,6 +26,7 @@ v1.9 - Replaced Autopilot Group Tags with the Autopilot Group Tag Tool: serial/C
 v2.0 - Added App Management: all-platform inventory, bulk app assignments, and settings-preserving direct assignment editing/removal
 v2.1 - Added App Management Replace: previewed, add-first replacement of same-intent direct app assignments
 v2.2 - Added Device Actions: bulk Sync, Restart and Fresh Start on devices from an Entra group, CSV file, or pasted list
+v2.3 - Added read-only Device Lookup by name or CSV, with device properties and CSV export
 
 .PRIVATEDATA
 #>
@@ -45,6 +46,7 @@ v2.2 - Added Device Actions: bulk Sync, Restart and Fresh Start on devices from 
       Tab 5 - Audit Lookup       : Search historical Intune changes by user and target name.
       Tab 6 - App Management     : Load/filter apps, set Win32 available uninstall, bulk assign/replace, and inspect/edit/remove assignments.
       Tab 7 - Device Actions     : Bulk Sync, Restart, or Fresh Start on devices chosen by Entra group, CSV file, or pasted list.
+      Tab 8 - Device Lookup      : Look up exact device names or a DeviceName CSV and export Intune-reported properties.
 
 .EXAMPLE
     Interactive (user) authentication:
@@ -82,7 +84,7 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 
-$script:ToolVersion = '2.2'
+$script:ToolVersion = '2.3'
 $script:GraphState = [hashtable]::Synchronized(@{
     RequestedTenant = $TenantId
     ExpectedTenant = ''
@@ -819,6 +821,8 @@ $script:GraphState = [hashtable]::Synchronized(@{
                             <RadioButton x:Name="NavGroupTags" GroupName="ToolNavigation" Tag="1"
                                          Content="Group Tags" Style="{StaticResource NavItem}"/>
                             <TextBlock Text="DEVICES" Style="{StaticResource NavCategory}"/>
+                            <RadioButton x:Name="NavDeviceLookup" GroupName="ToolNavigation" Tag="7"
+                                         Content="Device Lookup" Style="{StaticResource NavItem}"/>
                             <RadioButton x:Name="NavDuplicateDevices" GroupName="ToolNavigation" Tag="3"
                                          Content="Duplicate Devices" Style="{StaticResource NavItem}"/>
                             <RadioButton x:Name="NavDeviceActions" GroupName="ToolNavigation" Tag="6"
@@ -1400,6 +1404,7 @@ $script:GraphState = [hashtable]::Synchronized(@{
                                             <GridViewColumn Header="Current Tag" DisplayMemberBinding="{Binding GroupTag}" Width="120"/>
                                             <GridViewColumn Header="CSV Tag" DisplayMemberBinding="{Binding CsvTag}" Width="100"/>
                                             <GridViewColumn Header="Assigned Profile" DisplayMemberBinding="{Binding ProfileName}" Width="180"/>
+                                            <GridViewColumn Header="Enrollment Profile" DisplayMemberBinding="{Binding EnrollmentProfile}" Width="180"/>
                                             <GridViewColumn Header="Profile Status" DisplayMemberBinding="{Binding ProfileAssignmentStatus}" Width="120"/>
                                             <GridViewColumn Header="Assigned Date" DisplayMemberBinding="{Binding ProfileAssignedDate}" Width="170"/>
                                             <GridViewColumn Header="Lookup" DisplayMemberBinding="{Binding LookupStatus}" Width="90"/>
@@ -2180,6 +2185,88 @@ $script:GraphState = [hashtable]::Synchronized(@{
                     </Expander>
                 </Grid>
             </TabItem>
+            <TabItem Header="Device Lookup">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <GroupBox Header="Look up devices by exact name">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/><ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="Auto"/><ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox x:Name="TxtDLName" ToolTip="Enter one exact Intune device name (case-insensitive)"/>
+                                <Button x:Name="BtnDLLookup" Grid.Column="2" Content="Lookup" Style="{StaticResource PrimaryBtn}"/>
+                                <Button x:Name="BtnDLImportCsv" Grid.Column="4" Content="Import CSV..." Style="{StaticResource SecondaryBtn}"/>
+                            </Grid>
+                            <TextBlock x:Name="TxtDLCsvFile" Text="CSV requires a DeviceName column; comma or semicolon delimited."
+                                       Foreground="{DynamicResource SubTextBrush}" FontSize="11" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Text="Encryption is Intune-reported, not verified BitLocker status. OS Build shows the full OS version. Each lookup replaces the results."
+                                       Foreground="{DynamicResource SubTextBrush}" FontSize="11" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                        </StackPanel>
+                    </GroupBox>
+                    <GroupBox Grid.Row="1" Header="Device properties">
+                        <Grid>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                            <Grid Margin="0,0,0,8">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="8"/><ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock x:Name="TxtDLCounters" Text="No lookup yet" FontSize="11" VerticalAlignment="Center"
+                                           Foreground="{DynamicResource SubTextBrush}"/>
+                                <Button x:Name="BtnDLExport" Grid.Column="1" Content="Export CSV..." Style="{StaticResource SecondaryBtn}" IsEnabled="False"/>
+                                <Button x:Name="BtnDLClear" Grid.Column="3" Content="Clear" Style="{StaticResource TertiaryBtn}" IsEnabled="False"/>
+                            </Grid>
+                            <ListView x:Name="ListDLDevices" Grid.Row="1" SelectionMode="Extended">
+                                <ListView.View>
+                                    <GridView ColumnHeaderContainerStyle="{StaticResource SortableGridViewColumnHeader}">
+                                        <GridViewColumn Header="Device name" DisplayMemberBinding="{Binding DeviceName}" Width="160"/>
+                                        <GridViewColumn Header="Serial number" DisplayMemberBinding="{Binding SerialNumber}" Width="150"/>
+                                        <GridViewColumn Header="Manufacturer" DisplayMemberBinding="{Binding Manufacturer}" Width="150"/>
+                                        <GridViewColumn Header="Model" DisplayMemberBinding="{Binding Model}" Width="160"/>
+                                        <GridViewColumn Header="Operating System" DisplayMemberBinding="{Binding OperatingSystem}" Width="120"/>
+                                        <GridViewColumn Header="OS Build" DisplayMemberBinding="{Binding OSBuild}" Width="140"/>
+                                        <GridViewColumn Header="Encryption (Intune-reported)" DisplayMemberBinding="{Binding EncryptionState}" Width="190"/>
+                                        <GridViewColumn Header="Compliance" DisplayMemberBinding="{Binding Compliance}" Width="110"/>
+                                        <GridViewColumn Header="Enrollment profile" DisplayMemberBinding="{Binding EnrollmentProfile}" Width="180"/>
+                                        <GridViewColumn Header="Enrolled date (local)" DisplayMemberBinding="{Binding EnrolledDate}" Width="200"/>
+                                        <GridViewColumn Header="Lookup status" DisplayMemberBinding="{Binding LookupStatus}" Width="110"/>
+                                        <GridViewColumn Header="Input name" DisplayMemberBinding="{Binding InputName}" Width="160"/>
+                                        <GridViewColumn Header="Intune device ID" DisplayMemberBinding="{Binding Id}" Width="260"/>
+                                        <GridViewColumn Header="Details" DisplayMemberBinding="{Binding Details}" Width="320"/>
+                                    </GridView>
+                                </ListView.View>
+                            </ListView>
+                            <Border x:Name="DLEmptyState" Grid.Row="1" Background="{DynamicResource InputBgBrush}" Padding="24" IsHitTestVisible="False">
+                                <TextBlock Text="Enter a device name or import a DeviceName CSV to begin."
+                                           Foreground="{DynamicResource SubTextBrush}" TextWrapping="Wrap"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Border>
+                        </Grid>
+                    </GroupBox>
+                    <Expander x:Name="DeviceLookupActivityExpander" Grid.Row="2" IsExpanded="False" Margin="0,4,0,0">
+                        <Expander.Header>
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                <TextBlock Text="Activity" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource TextBrush}"/>
+                                <TextBlock x:Name="TxtDeviceLookupActivitySummary" Grid.Column="1" Text="No activity yet" FontSize="10"
+                                           Foreground="{DynamicResource SubTextBrush}" TextTrimming="CharacterEllipsis" Margin="12,0,0,0"/>
+                            </Grid>
+                        </Expander.Header>
+                        <ScrollViewer x:Name="DeviceLookupLogScroll" VerticalScrollBarVisibility="Auto" MaxHeight="150">
+                            <RichTextBox x:Name="TxtDeviceLookupLog" IsReadOnly="True"
+                                         Background="{DynamicResource InputBgBrush}" Foreground="{DynamicResource TextBrush}"
+                                         BorderThickness="0" FontFamily="Consolas" FontSize="11"
+                                         VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Disabled"/>
+                        </ScrollViewer>
+                    </Expander>
+                </Grid>
+            </TabItem>
         </TabControl>
 
             </Grid>
@@ -2308,9 +2395,10 @@ $script:ToolPageInfoByIndex = @{
     4 = @{ Title = 'Audit Lookup'; Description = 'Search the Intune audit log for historical changes by the user who made them and by the name of the changed object.' }
     5 = @{ Title = 'App Management'; Description = 'Load and filter Intune apps, bulk assign them to groups, and inspect or edit existing direct assignments (including available/uninstall intents).' }
     6 = @{ Title = 'Device Actions'; Description = 'Run Sync, Restart or Fresh Start (Windows) on many Intune managed devices at once. Build the device list from an Entra group, a CSV file or a pasted list of names, serial numbers or IDs.' }
+    7 = @{ Title = 'Device Lookup'; Description = 'Look up exact Intune device names, typed individually or imported from CSV, review device properties, and export all matching records.' }
 }
 $script:NavigationByIndex = @{}
-foreach ($navigationName in @('NavProfileManagement', 'NavGroupTags', 'NavSettingSearch', 'NavDuplicateDevices', 'NavDeviceActions', 'NavAuditLookup', 'NavAppManagement')) {
+foreach ($navigationName in @('NavProfileManagement', 'NavGroupTags', 'NavSettingSearch', 'NavDuplicateDevices', 'NavDeviceActions', 'NavDeviceLookup', 'NavAuditLookup', 'NavAppManagement')) {
     $navigationItem = $window.FindName($navigationName)
     if (-not $navigationItem) { continue }
     $script:NavigationByIndex[[int]$navigationItem.Tag] = $navigationItem
@@ -2625,7 +2713,7 @@ function Update-APDeviceView {
     $ListDevices.Items.Clear()
     foreach ($row in $script:APRows) {
         if ($term) {
-            $haystack = @($row.RequestedSerial, $row.DeviceName, $row.GroupTag, $row.CsvTag, $row.ProfileName,
+            $haystack = @($row.RequestedSerial, $row.DeviceName, $row.GroupTag, $row.CsvTag, $row.ProfileName, $row.EnrollmentProfile,
                 $row.LookupStatus, $row.UpdateStatus, $row.FreshStartStatus, $row.Details) -join "`n"
             if ($haystack.IndexOf($term, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
         }
@@ -2706,7 +2794,7 @@ function Get-APUpdatePlan {
 
 function Export-APDeviceRows {
     param([Parameter(Mandatory)][string]$Path)
-    $columns = 'RequestedSerial', 'SerialNumber', 'DeviceName', 'GroupTag', 'CsvTag', 'CsvIssue', 'ProfileName',
+    $columns = 'RequestedSerial', 'SerialNumber', 'DeviceName', 'GroupTag', 'CsvTag', 'CsvIssue', 'ProfileName', 'EnrollmentProfile',
         'ProfileAssignmentStatus', 'ProfileAssignedDate', 'ProfileAssignedDateTimeUtc', 'LookupStatus', 'ManagedDeviceStatus',
         'UpdateStatus', 'FreshStartStatus', 'PreviousTag', 'RequestedTag', 'LastAction', 'Details', 'AutopilotId', 'ManagedDeviceId',
         'AutopilotDisplayName', 'Model', 'Manufacturer'
@@ -2930,6 +3018,10 @@ function Invoke-InBackground {
             $activityExpander = $DeviceActionActivityExpander
             $activitySummary = $TxtDeviceActionActivitySummary
         }
+        'TxtDeviceLookupLog' {
+            $activityExpander = $DeviceLookupActivityExpander
+            $activitySummary = $TxtDeviceLookupActivitySummary
+        }
         'TxtAppLog' {
             $activityExpander = $AppUI.AppActivityExpander
             $activitySummary = $AppUI.TxtAppActivitySummary
@@ -2967,7 +3059,6 @@ function Invoke-InBackground {
         }
         $outputAction = $Worker.OutputAction
     }
-
     $ps   = [System.Management.Automation.PowerShell]::Create()
     $pool = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspacePool(1, 1)
     $pool.Open()
@@ -3028,6 +3119,11 @@ try {
     $capturedSignInOut = $BtnSignInOut
     $capturedStatusIndicator = $EllipseStatus
     $capturedCancelHandle = $CancelHandle
+    $capturedReceiveOutput = Get-Command Receive-BackgroundOutput -CommandType Function
+    $capturedUpdateProfiles = Get-Command Update-ProfileCounters -CommandType Function
+    $capturedUpdateAutopilot = Get-Command Update-APCounters -CommandType Function
+    $capturedUpdateSettings = Get-Command Update-SettingSearchResultState -CommandType Function
+    $capturedUpdateDuplicates = Get-Command Update-DuplicateDeviceState -CommandType Function
     $capturedQueues = @{
         LogQueue = $logQueue; OutputQueue = $outputQueue; OutputAction = $outputAction
         LogBox = $LogBox; LogScroll = $LogScroll; Expander = $activityExpander; Summary = $activitySummary
@@ -3035,7 +3131,7 @@ try {
     $capturedDuplicateState = $script:DuplicateState
     $capturedDuplicateCount = $TxtDuplicateCount
     $timer.Add_Tick({
-        Receive-BackgroundOutput @capturedQueues
+        & $capturedReceiveOutput @capturedQueues
         if ($capturedQueues.LogBox.Name -eq 'TxtDuplicateLog' -and $capturedDuplicateState.Busy -and
             $capturedDuplicateState.Cancel -and $capturedDuplicateState.ScanTimer) {
             $capturedDuplicateCount.Text = "$($capturedDuplicateState.Message) Elapsed: $([math]::Floor($capturedDuplicateState.ScanTimer.Elapsed.TotalSeconds)) s."
@@ -3043,12 +3139,22 @@ try {
         if ($handle.IsCompleted) {
             $timer.Stop()
             if ($capturedCancelHandle) { $capturedCancelHandle.Stop = $null }
+            $workerStopped = $false
             try   { $ps.EndInvoke($handle) } catch {
+                $workerStopped = $true
                 if ($capturedQueues.LogBox) {
                     $capturedQueues.LogQueue.Enqueue([PSCustomObject]@{ Message = "Background task stopped: $($_.Exception.Message)"; Level = 'WARN' })
                 }
             }
-            Receive-BackgroundOutput @capturedQueues
+            if (-not $workerStopped) {
+                foreach ($workerError in $ps.Streams.Error) {
+                    $capturedQueues.LogQueue.Enqueue([PSCustomObject]@{
+                        Message = "Background task error: $($workerError.ToString())"
+                        Level = 'ERR'
+                    })
+                }
+            }
+            & $capturedReceiveOutput @capturedQueues
             $ps.Dispose(); $pool.Close(); $pool.Dispose()
             foreach ($b in $capturedButtons) {
                 $b.IsEnabled = $capturedEnabled[$b]
@@ -3058,10 +3164,10 @@ try {
             }
             if ($capturedOverlay) { $capturedOverlayCtl.Visibility = 'Collapsed' }
             if ($capturedOnComplete) { & $capturedOnComplete }
-            Update-ProfileCounters
-            Update-APCounters
-            Update-SettingSearchResultState
-            Update-DuplicateDeviceState
+            & $capturedUpdateProfiles
+            & $capturedUpdateAutopilot
+            & $capturedUpdateSettings
+            & $capturedUpdateDuplicates
             if ($capturedGraphState.Connected) {
                 $capturedIsConnected.Value = $true
                 $capturedGraphUser.Value = [string]$capturedGraphState.Account
@@ -4468,6 +4574,119 @@ Update-DACounters
 
 #endregion Device Actions
 
+#region Device Lookup
+
+foreach ($controlName in @(
+    'TxtDLName', 'BtnDLLookup', 'BtnDLImportCsv', 'TxtDLCsvFile', 'TxtDLCounters', 'BtnDLExport',
+    'BtnDLClear', 'ListDLDevices', 'DLEmptyState', 'DeviceLookupActivityExpander',
+    'TxtDeviceLookupActivitySummary', 'DeviceLookupLogScroll', 'TxtDeviceLookupLog'
+)) { Set-Variable -Name $controlName -Value $window.FindName($controlName) }
+$script:DeviceLookupState = @{ Busy = $false; Rows = @(); Results = [System.Collections.Generic.List[object]]::new() }
+Enable-ListViewSorting -ListView $ListDLDevices
+
+function Write-DeviceLookupLog {
+    param([string]$Message, [string]$Level = 'INFO')
+    Write-ActivityEntry -LogBox $TxtDeviceLookupLog -LogScroll $DeviceLookupLogScroll `
+        -Expander $DeviceLookupActivityExpander -Summary $TxtDeviceLookupActivitySummary -Message $Message -Level $Level
+}
+
+function Update-DeviceLookupState {
+    $state = $script:DeviceLookupState
+    $hasRows = $state.Rows.Count -gt 0
+    $TxtDLName.IsEnabled = -not $state.Busy
+    Set-ButtonAvailability -Button $BtnDLLookup -Available (-not $state.Busy)
+    Set-ButtonAvailability -Button $BtnDLImportCsv -Available (-not $state.Busy)
+    Set-ButtonAvailability -Button $BtnDLExport -Available ($hasRows -and -not $state.Busy)
+    Set-ButtonAvailability -Button $BtnDLClear -Available ($hasRows -and -not $state.Busy)
+    $DLEmptyState.Visibility = if ($hasRows -or $state.Busy) { 'Collapsed' } else { 'Visible' }
+    if ($state.Busy) { $TxtDLCounters.Text = 'Looking up devices...' }
+    elseif ($hasRows) {
+        $found = @($state.Rows | Where-Object LookupStatus -eq 'Found').Count
+        $missing = @($state.Rows | Where-Object LookupStatus -eq 'NotFound').Count
+        $failed = @($state.Rows | Where-Object LookupStatus -eq 'Failed').Count
+        $TxtDLCounters.Text = "$($state.Rows.Count) rows | $found found | $missing not found | $failed failed"
+    } else { $TxtDLCounters.Text = 'No results. Enter a name or import CSV; see Activity for errors.' }
+}
+
+function Clear-DeviceLookupReport {
+    $script:DeviceLookupState.Rows = @()
+    $script:DeviceLookupState.Results.Clear()
+    $ListDLDevices.Items.Clear()
+    $TxtDLCsvFile.Text = 'CSV requires a DeviceName column; comma or semicolon delimited.'
+    $TxtDLCsvFile.ToolTip = $null
+    Update-DeviceLookupState
+}
+
+function Start-DeviceLookup {
+    param([Parameter(Mandatory)][hashtable]$Parameters)
+    $state = $script:DeviceLookupState
+    if ($state.Busy) { Write-DeviceLookupLog 'Wait for the current lookup to finish.' 'WARN'; return }
+    if ($Parameters.ContainsKey('DeviceName') -and [string]::IsNullOrWhiteSpace($Parameters.DeviceName)) {
+        Write-DeviceLookupLog 'Enter one device name.' 'ERR'
+        return
+    }
+    $worker = New-IntuneToolboxFeatureWorker -RelativePath 'Get-IntuneDeviceLookup.ps1' -Parameters $Parameters `
+        -Scopes @('DeviceManagementManagedDevices.Read.All') -OutputAction { param($item) $script:DeviceLookupState.Results.Add($item) }
+    if ($worker.PermissionError) { Write-DeviceLookupLog $worker.PermissionError 'ERR'; return }
+    Clear-DeviceLookupReport
+    if ($Parameters.ContainsKey('CsvPath')) {
+        $TxtDLCsvFile.Text = Split-Path $Parameters.CsvPath -Leaf
+        $TxtDLCsvFile.ToolTip = $Parameters.CsvPath
+    }
+    $state.Busy = $true
+    Update-DeviceLookupState
+    Write-DeviceLookupLog 'Starting device lookup in the background.'
+    try {
+        Invoke-InBackground -Worker $worker -Buttons @($BtnDLLookup, $BtnDLImportCsv, $BtnDLExport, $BtnDLClear) `
+            -BusyLabel 'Looking up...' -LogBox $TxtDeviceLookupLog -LogScroll $DeviceLookupLogScroll `
+            -DarkMode $script:IsDarkMode -OnComplete {
+                $script:DeviceLookupState.Busy = $false
+                $script:DeviceLookupState.Rows = @($script:DeviceLookupState.Results.ToArray())
+                foreach ($row in $script:DeviceLookupState.Rows) { [void]$ListDLDevices.Items.Add($row) }
+                if (-not $script:DeviceLookupState.Rows.Count) {
+                    Write-DeviceLookupLog 'No lookup results were returned. Check earlier Activity entries for errors.' 'ERR'
+                }
+                Update-DeviceLookupState
+            }
+    } catch {
+        $state.Busy = $false
+        Update-DeviceLookupState
+        Write-DeviceLookupLog "Could not start lookup: $($_.Exception.Message)" 'ERR'
+    }
+}
+
+function Export-DeviceLookupCsv {
+    param([Parameter(Mandatory)][string]$Path)
+    if ($script:DeviceLookupState.Busy -or -not $script:DeviceLookupState.Rows.Count) { throw 'No completed device lookup is available to export.' }
+    $encoding = if ($PSVersionTable.PSVersion.Major -ge 6) { 'utf8BOM' } else { 'UTF8' }
+    $script:DeviceLookupState.Rows | Select-Object DeviceName, SerialNumber, Manufacturer, Model, OperatingSystem, OSBuild, EncryptionState,
+        Compliance, EnrollmentProfile, EnrolledDate, LookupStatus, InputName, Id, Details, TenantId |
+        Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding $encoding
+}
+
+$BtnDLLookup.Add_Click({ Start-DeviceLookup -Parameters @{ DeviceName = $TxtDLName.Text } })
+$BtnDLImportCsv.Add_Click({
+    if ($script:DeviceLookupState.Busy) { return }
+    $dialog = [Microsoft.Win32.OpenFileDialog]::new()
+    $dialog.Filter = 'CSV files (*.csv)|*.csv'
+    if ($dialog.ShowDialog($window) -eq $true) { Start-DeviceLookup -Parameters @{ CsvPath = $dialog.FileName } }
+})
+$BtnDLClear.Add_Click({ if (-not $script:DeviceLookupState.Busy) { Clear-DeviceLookupReport } })
+$BtnDLExport.Add_Click({
+    if ($script:DeviceLookupState.Busy -or -not $script:DeviceLookupState.Rows.Count) { return }
+    $dialog = [Microsoft.Win32.SaveFileDialog]::new()
+    $dialog.Filter = 'CSV files (*.csv)|*.csv'
+    $dialog.FileName = "IntuneDeviceLookup_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+    if ($dialog.ShowDialog($window) -ne $true) { return }
+    try {
+        Export-DeviceLookupCsv -Path $dialog.FileName
+        Write-DeviceLookupLog "Exported $($script:DeviceLookupState.Rows.Count) row(s) to $($dialog.FileName)." 'OK'
+    } catch { Write-DeviceLookupLog "CSV export failed: $($_.Exception.Message)" 'ERR' }
+})
+Update-DeviceLookupState
+
+#endregion Device Lookup
+
 #region Tab 3 — Setting Search
 
 function Write-SettingSearchLog {
@@ -5512,6 +5731,7 @@ $AppUI.ComboAppFilterMode.Add_SelectionChanged({ Show-Panel $AppUI.PanelAppFilte
 Reset-AppInventory
 
 $BtnSignInOut.Add_Click({
+    if ($script:DeviceLookupState.Busy) { Write-DeviceLookupLog 'Wait for the device lookup before changing sign-in.' 'WARN'; return }
     if ($script:AppState.Busy) { Write-AppLog 'Wait for the app operation before changing sign-in.' 'WARN'; return }
     if ($script:DuplicateState.Busy) { Write-DuplicateLog 'Wait for the duplicate-device operation before changing sign-in.' 'WARN'; return }
     if ($script:AuditState.Busy) { Write-AuditLog 'Wait for the audit search before changing sign-in.' 'WARN'; return }
@@ -5532,6 +5752,8 @@ $BtnSignInOut.Add_Click({
         Clear-DuplicateReport 'Signed out. Scan again after reconnecting.'
         Clear-IntuneAuditReport 'Signed out. Search again after reconnecting.'
         Clear-AppManagement
+        Clear-DeviceLookupReport
+        $TxtDLName.Clear()
         Update-DuplicateDeviceState
         $TxtGraphConnectionStatus.Text = "Not connected"
         $BtnSignInOut.Content = "Sign in"
@@ -5585,6 +5807,7 @@ if ($ValidateOnly) {
         'Features\Get-IntuneDuplicateDevices.ps1',
         'Features\Remove-IntuneDuplicateDevices.ps1',
         'Features\Invoke-IntuneDeviceAction.ps1',
+        'Features\Get-IntuneDeviceLookup.ps1',
         'Shared\Get-IntuneDuplicateDeviceAnalysis.ps1'
     ) | ForEach-Object { Join-Path $PSScriptRoot $_ }
     $missingFeatures = @($featurePaths | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })

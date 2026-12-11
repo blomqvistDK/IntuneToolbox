@@ -21,6 +21,7 @@ IntuneToolbox/
 |   |-- Search-IntuneSettings.ps1
 |   |-- Search-IntuneAuditEvents.ps1
 |   |-- Get-IntuneDuplicateDevices.ps1
+|   |-- Get-IntuneDeviceLookup.ps1
 |   `-- Remove-IntuneDuplicateDevices.ps1
 |-- Shared/
 |   |-- Set-ToolboxTaskbar.ps1
@@ -100,6 +101,37 @@ Supports Settings Catalog, classic Device Configuration, and Administrative Temp
 Administrative Templates are loaded from the tenant's `groupPolicyConfigurations` collection, including built-in and custom/imported ADMX profiles. They support assignment, rename, delete, name/platform/assignment filtering, assignment summaries, name previews, and CSV export. They are treated as Windows profiles. This is tenant inventory, not JSON import or restore.
 
 Optional succeeded counts remain available for the existing profile types. Administrative Templates show `N/A` when succeeded counts are requested because their resource does not expose the reporting endpoint used by those types. Settings Search remains Settings Catalog-only. Name previews use `-Match`, `-Replace`, `-Prefix`, and `-Suffix`.
+
+### Device Lookup
+
+Open **Device Lookup**, enter one exact Intune device name and click **Lookup**, or click **Import CSV...** to look up a UTF-8 file with a `DeviceName` column. Comma and semicolon delimiters are supported:
+
+```csv
+DeviceName
+PC-001
+PC-002
+```
+
+Names are trimmed and matched case-insensitively, with no partial/wildcard, serial-number, ID, or group matching. Blank CSV cells are skipped and repeated input names are looked up once. Missing headers and inputs with no usable names are rejected with errors in Activity. There is no fixed name-count cap; names are processed sequentially in the background, with Graph pagination and retry handling.
+
+The sortable table shows **Device name**, **Serial number**, **Manufacturer**, **Model**, **Operating System**, **OS Build**, **Encryption (Intune-reported)**, **Compliance**, **Enrollment profile**, and **Enrolled date**, plus input name, lookup status, Intune device ID, and details. Serial number, manufacturer, and model come from Intune and show `Unknown` when unavailable. All records sharing a name are shown separately; review their device IDs. `NotFound` means no visible managed-device record matched; `Failed` means the query failed, not that the device is absent. If a later Graph page fails, partial matches for that name are discarded and it is reported as Failed.
+
+- **OS Build** is the full Intune `osVersion`, including any build/revision; it is not a Windows marketing-release label.
+- **Encryption** uses Intune's `isEncrypted`: Encrypted, Not encrypted, or Unknown when no Boolean is returned. This is not verified BitLocker-specific status, nor proof that a recovery key exists. No recovery keys are retrieved.
+- **Compliance** is the Intune-reported `complianceState`.
+- **Enrollment profile** uses the managed device's `enrollmentProfileName`, not a separate lookup of current Autopilot deployment-profile assignments. If the list response has no profile name, the toolbox reads that managed device by ID. An explicitly empty value in the detail response shows Not assigned; a missing/null value or failed detail request shows Unknown and an explanation in Details and Activity. The other device properties remain available.
+- **Enrolled date** uses `enrolledDateTime`, displayed and exported in the computer's local time with its UTC offset. Missing or invalid dates show Unknown; invalid values are reported in Details and Activity.
+- Missing OS, version, or compliance data shows Unknown; missing values do not imply a healthy or compliant device.
+
+Each lookup replaces the prior results. **Export CSV...** exports the complete report, including duplicate records, NotFound/Failed rows, details, and tenant ID. It does not depend on highlighted rows or on-screen sorting. Export is disabled until results exist and while a lookup runs. Sign-out clears lookup results; sign-in changes are blocked while lookup runs.
+
+```powershell
+$rows = & .\Features\Get-IntuneDeviceLookup.ps1 -DeviceName 'PC-001' -PassThru
+$rows = & .\Features\Get-IntuneDeviceLookup.ps1 -CsvPath '.\devices.csv' -TenantId 'tenant-guid' -PassThru
+$rows | Export-Csv -LiteralPath '.\lookup-results.csv' -NoTypeInformation -Encoding UTF8
+```
+
+The feature is read-only and requires `DeviceManagementManagedDevices.Read.All`; the existing matching ReadWrite grant also satisfies it. `-SkipGraphConnect` requires an existing session with the required scope and, when specified, the same tenant. The account also needs appropriate Intune roles, consent, and licensing; results are limited by RBAC visibility. The [Graph beta managed-device API](https://learn.microsoft.com/en-us/graph/api/resources/intune-devices-manageddevice?view=graph-rest-beta) is used for enrollment-profile data and may change. No device actions or configuration changes are performed.
 
 ### Assignments
 
@@ -204,7 +236,9 @@ Inventory rows include nullable Boolean `AllowAvailableUninstall` and `AllowAvai
 
 ### Autopilot Group Tags
 
-The **Autopilot Group Tags** page looks up Autopilot devices by serial number (typed, pasted, or from a CSV with a serial-number column and an optional `GroupTag`/`NewGroupTag` column). It shows the current group tag, CSV tag, assigned deployment profile, profile assignment date, and Intune device name. Selected devices can receive the entered tag, their CSV tags, or have their tag cleared, optionally followed by a tenant-wide Autopilot sync. Results can be filtered, refreshed, and exported to CSV. **Fresh Start** reinstalls Windows and removes apps and user data (`keepUserData=false`); wait for the intended deployment profile assignment first, because a tag change does not guarantee profile readiness. Every change is previewed and confirmed before it is sent.
+The **Autopilot Group Tags** page looks up Autopilot devices by serial number (typed, pasted, or from a CSV with a serial-number column and an optional `GroupTag`/`NewGroupTag` column). It shows the current group tag, CSV tag, assigned deployment profile, profile assignment date, Intune device name, and enrollment profile. Selected devices can receive the entered tag, their CSV tags, or have their tag cleared, optionally followed by a tenant-wide Autopilot sync. Results can be filtered, refreshed, and exported to CSV. **Fresh Start** reinstalls Windows and removes apps and user data (`keepUserData=false`); wait for the intended deployment profile assignment first, because a tag change does not guarantee profile readiness. Every change is previewed and confirmed before it is sent.
+
+**Assigned Profile** is the current Autopilot deployment-profile assignment. **Enrollment Profile** is the Intune managed device's `enrollmentProfileName` and can differ from that assignment. The lookup makes an additional read-only Microsoft Graph beta detail request per uniquely matched managed device. `Not enrolled` means no matching Intune device was visible in a completed lookup, not proof that none exists: permissions and Intune RBAC can limit visibility. An explicitly empty profile shows `Not assigned`; ambiguous matches, missing profile values, and lookup failures show `Unknown`, with an explanation in Details and Activity.
 
 ```powershell
 & .\Features\Invoke-AutopilotGroupTagOperation.ps1 -Action Lookup -SerialNumber 'PF12345','PF67890' -PassThru
@@ -215,7 +249,7 @@ $devices = & .\Features\Invoke-AutopilotGroupTagOperation.ps1 -Action Lookup -De
 & .\Features\Invoke-AutopilotGroupTagOperation.ps1 -Action ApplyTag -Device $devices -NewTag 'Production' -SyncAfterUpdate -WhatIf -PassThru
 ```
 
-The same feature ships with the standalone `AutoPilot\AutopilotGroupTagTool`; its test suite covers the feature script in depth.
+The standalone `AutoPilot\AutopilotGroupTagTool` provides a separate version of the Group Tags feature.
 
 `-Action` accepts `GetTags`, `GetDevices`, or `UpdateTags`. Updates support `-WhatIf`; the GUI also confirms before applying tags.
 
@@ -353,6 +387,8 @@ Do not run the attached standalone cleanup script as a performance test: it has 
 For a stalled large-tenant scan, share only sanitized timestamps, counts, phase durations, SDK settings, and HTTP error status. Remove tenant IDs, device/user identifiers, URLs/continuation tokens, and any credentials from error text before sharing; do not share the inventory/report. The synthetic tests cannot establish a tenant-side root cause without this timing evidence. Existing timeout/retry behavior remains unchanged.
 
 ## Offline Validation
+
+Device Lookup checks cover exact names and escaping, duplicate records across pages, CSV validation/deduplication, missing properties, failed versus not-found queries, scope/tenant verification, GUI navigation/busy states/result replacement/sign-out, and complete CSV export. A separate-process test launches the GUI in its own script scope and exercises successful and failed lookups with a mocked Graph module. Offline tests do not verify service-side name-filter casing or property availability in a live tenant.
 
 ```powershell
 powershell.exe -NoProfile -STA -File .\Tests\Test-IntuneToolbox.ps1

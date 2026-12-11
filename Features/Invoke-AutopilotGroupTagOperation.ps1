@@ -6,14 +6,14 @@
     Actions:
       ImportCsv    - Reads a headered CSV with a serial-number column and an optional GroupTag/NewGroupTag column.
       Lookup       - Resolves serial numbers to Autopilot devices and returns the current group tag,
-                     assigned deployment profile, profile assignment date, and Intune device name.
+                     assigned deployment profile, profile assignment date, Intune device name and enrollment profile.
       ApplyTag     - Sets one entered tag (-NewTag) on the supplied, uniquely matched devices.
       ApplyCsvTags - Sets each device's CSV tag (CsvTag). Blank CSV tags mean no change.
       ClearTag     - Clears the group tag on the supplied devices.
     FreshStart   - Requests Intune Fresh Start on selected Windows devices, removing apps and user data.
       Sync         - Requests a tenant-wide Autopilot sync.
 
-    Profile details and assignment dates come from the Microsoft Graph beta endpoint; tag updates,
+    Profile details, enrollment profiles and assignment dates come from the Microsoft Graph beta endpoint; tag updates,
     sync, Fresh Start, and Intune device names use v1.0. Wait for the intended deployment profile
     assignment before Fresh Start; a tag update does not guarantee profile readiness.
 
@@ -123,11 +123,14 @@ function Invoke-GraphRead {
 }
 
 function Get-GraphPages {
-    param([Parameter(Mandatory)][string]$Uri)
+    param([Parameter(Mandatory)][string]$Uri, [switch]$RequireCollection)
     $items = [System.Collections.Generic.List[object]]::new()
     $nextUri = $Uri
     while ($nextUri) {
         $response = Invoke-GraphRead -Uri $nextUri
+        if ($RequireCollection -and $response.value -isnot [System.Collections.IList]) {
+            throw 'Graph returned an incomplete managed-device collection.'
+        }
         foreach ($item in @($response.value)) { if ($null -ne $item) { $items.Add($item) } }
         $nextUri = [string]$response.'@odata.nextLink'
     }
@@ -170,6 +173,8 @@ function New-DeviceRow {
         CsvTag = $CsvTag
         CsvIssue = $CsvIssue
         ProfileName = ''
+        EnrollmentProfile = 'Unknown'
+        EnrollmentProfileIssue = ''
         ProfileId = ''
         ProfileAssignmentStatus = ''
         ProfileAssignedDate = ''
@@ -280,8 +285,8 @@ function Import-SerialCsv {
 #region Lookup
 function Get-ManagedDeviceInfo {
     param([string]$ManagedDeviceId, [string]$Serial, [hashtable]$ManagedIndex)
-    $info = @{ Name = ''; Id = ''; Status = 'Not found in Intune'; Error = '' }
-    if ($ManagedIndex) {
+    $info = @{ Name = ''; Id = ''; Status = 'Not found in Intune'; Error = ''; EnrollmentProfile = 'Unknown'; ProfileIssue = '' }
+    if ($null -ne $ManagedIndex) {
         $candidates = @($ManagedIndex[(Get-NormalizedSerial $Serial)])
         $linked = @($candidates | Where-Object { $_ -and [string]$_.id -eq $ManagedDeviceId })
         if ($linked.Count -eq 1) { $candidates = $linked }
@@ -290,7 +295,10 @@ function Get-ManagedDeviceInfo {
         if ($ManagedDeviceId -and $ManagedDeviceId -ne $script:EmptyGuid) {
             try {
                 $managed = Invoke-GraphRead -Uri "$script:GraphV1/managedDevices/$([uri]::EscapeDataString($ManagedDeviceId))?`$select=id,deviceName,serialNumber"
-                if ($managed) { $candidates = @($managed) }
+                if (-not $managed -or [string]$managed.id -ne $ManagedDeviceId) {
+                    throw 'The Intune device response did not identify the requested device.'
+                }
+                if ((Get-NormalizedSerial $managed.serialNumber) -eq (Get-NormalizedSerial $Serial)) { $candidates = @($managed) }
             } catch {
                 if (-not (Test-GraphNotFound $_)) { $info.Error = "Intune device lookup failed: $(Get-GraphErrorMessage $_)"; $info.Status = 'Error'; return $info }
             }
@@ -298,7 +306,7 @@ function Get-ManagedDeviceInfo {
         if ($candidates.Count -eq 0 -and $Serial) {
             try {
                 $filter = [uri]::EscapeDataString("serialNumber eq '$($Serial.Replace("'", "''"))'")
-                $candidates = @(Get-GraphPages -Uri "$script:GraphV1/managedDevices?`$filter=$filter&`$select=id,deviceName,serialNumber" |
+                $candidates = @(Get-GraphPages -Uri "$script:GraphV1/managedDevices?`$filter=$filter&`$select=id,deviceName,serialNumber" -RequireCollection |
                     Where-Object { (Get-NormalizedSerial $_.serialNumber) -eq (Get-NormalizedSerial $Serial) })
             } catch {
                 $info.Error = "Intune device lookup failed: $(Get-GraphErrorMessage $_)"; $info.Status = 'Error'; return $info
@@ -310,10 +318,30 @@ function Get-ManagedDeviceInfo {
         $info.Name = Get-StringValue $candidates[0].deviceName
         $info.Id = Get-StringValue $candidates[0].id
         $info.Status = 'Found'
+        if (-not $info.Id) {
+            $info.ProfileIssue = 'Enrollment profile unavailable: the Intune device has no ID.'
+        } else {
+            try {
+                $detail = Invoke-GraphRead -Uri "$script:GraphBeta/managedDevices/$([uri]::EscapeDataString($info.Id))?`$select=id,enrollmentProfileName"
+                if (-not $detail.id -or [string]$detail.id -ne $info.Id) {
+                    throw 'The detail response did not identify the requested managed device.'
+                }
+                if ($detail.enrollmentProfileName -is [string]) {
+                    $info.EnrollmentProfile = if ([string]::IsNullOrWhiteSpace($detail.enrollmentProfileName)) { 'Not assigned' }
+                        else { $detail.enrollmentProfileName }
+                } else {
+                    $info.ProfileIssue = 'Enrollment profile was not returned by the Intune device detail request.'
+                }
+            } catch {
+                $info.ProfileIssue = "Enrollment profile lookup failed: $(Get-GraphErrorMessage $_)"
+            }
+        }
     } elseif ($candidates.Count -gt 1) {
         $info.Name = (@($candidates | ForEach-Object { Get-StringValue $_.deviceName }) | Sort-Object -Unique) -join ' | '
         $info.Status = "Multiple Intune devices ($($candidates.Count))"
+        $info.ProfileIssue = 'Enrollment profile unavailable: multiple Intune devices share this serial number.'
     }
+    if ($info.ProfileIssue) { Write-FeatureLog "[$Serial] $($info.ProfileIssue)" 'WARN' }
     return $info
 }
 
@@ -409,7 +437,7 @@ function Invoke-DeviceLookup {
         Write-FeatureLog "Loaded $($inventory.Count) Autopilot device(s)."
         try {
             Write-FeatureLog 'Loading Intune managed devices...'
-            $managedDevices = Get-GraphPages -Uri "$script:GraphV1/managedDevices?`$select=id,deviceName,serialNumber"
+            $managedDevices = Get-GraphPages -Uri "$script:GraphV1/managedDevices?`$select=id,deviceName,serialNumber" -RequireCollection
             $managedIndex = @{}
             foreach ($item in $managedDevices) {
                 $itemKey = Get-NormalizedSerial $item.serialNumber
@@ -441,6 +469,9 @@ function Invoke-DeviceLookup {
             $row.SerialNumber = Get-StringValue $candidates[0].serialNumber
             $row.GroupTag = (@($candidates | ForEach-Object { Get-StringValue $_.groupTag }) | Sort-Object -Unique) -join ' | '
             Add-RowDetail $row "$($candidates.Count) Autopilot records share this serial number; resolve the duplicates in Intune before updating."
+            $row.EnrollmentProfileIssue = 'Enrollment profile unavailable: multiple Autopilot records share this serial number.'
+            Add-RowDetail $row $row.EnrollmentProfileIssue
+            Write-FeatureLog "[$($row.RequestedSerial)] $($row.EnrollmentProfileIssue)" 'WARN'
         } elseif ($candidates.Count -eq 1) {
             $apDevice = $candidates[0]
             $row.SerialNumber = Get-StringValue $apDevice.serialNumber
@@ -473,10 +504,23 @@ function Invoke-DeviceLookup {
             $row.DeviceName = $managedInfo.Name
             if ($managedInfo.Id) { $row.ManagedDeviceId = $managedInfo.Id }
             $row.ManagedDeviceStatus = $managedInfo.Status
+            $row.EnrollmentProfile = if ($row.LookupStatus -eq 'Found' -and $managedInfo.Status -eq 'Not found in Intune') {
+                'Not enrolled'
+            } else { $managedInfo.EnrollmentProfile }
+            $row.EnrollmentProfileIssue = if ($managedInfo.ProfileIssue) { $managedInfo.ProfileIssue } else { $managedInfo.Error }
+            if ($row.LookupStatus -eq 'Not found' -and $managedInfo.Status -eq 'Not found in Intune') {
+                $row.EnrollmentProfileIssue = 'Enrollment profile unavailable: no visible Intune device matches this serial number.'
+                Write-FeatureLog "[$($row.RequestedSerial)] $($row.EnrollmentProfileIssue)" 'WARN'
+            }
             Add-RowDetail $row $managedInfo.Error
+            Add-RowDetail $row $managedInfo.ProfileIssue
+            if ($row.EnrollmentProfileIssue -and -not $managedInfo.Error -and -not $managedInfo.ProfileIssue) {
+                Add-RowDetail $row $row.EnrollmentProfileIssue
+            }
+            if ($managedInfo.Error) { Write-FeatureLog "[$($row.RequestedSerial)] $($managedInfo.Error)" 'WARN' }
             if ($row.LookupStatus -eq 'Not found' -and $managedInfo.Status -ne 'Not found in Intune' -and $managedInfo.Status -ne 'Error') {
                 $row.LookupStatus = 'Intune only'
-                $row.Details = 'Enrolled in Intune but not registered in Autopilot; group tags cannot be set.'
+                Add-RowDetail $row 'Enrolled in Intune but not registered in Autopilot; group tags cannot be set.'
             }
         }
         if ($row.CsvIssue) { Add-RowDetail $row $row.CsvIssue }
@@ -514,7 +558,7 @@ function Invoke-TagUpdate {
             if ($row.PSObject.Properties[$property.Name]) { $row.($property.Name) = $property.Value }
         }
         $row.RecordType = 'Device'
-        $row.Details = ''
+        $row.Details = $row.EnrollmentProfileIssue
         $row.LastAction = $Mode
         $row.PreviousTag = Get-StringValue $source.GroupTag
         $row.RequestedTag = ''
@@ -713,5 +757,5 @@ $results = switch ($Action) {
 if ($PassThru) { $results }
 else {
     $results | Where-Object { $_.RecordType -eq 'Device' } |
-        Format-Table RequestedSerial, DeviceName, GroupTag, CsvTag, ProfileName, ProfileAssignedDate, LookupStatus, UpdateStatus, FreshStartStatus -AutoSize
+        Format-Table RequestedSerial, DeviceName, GroupTag, CsvTag, ProfileName, EnrollmentProfile, ProfileAssignedDate, LookupStatus, UpdateStatus, FreshStartStatus -AutoSize
 }
